@@ -126,7 +126,11 @@ An app that defines a macro does so at its own build boundary (for example `targ
   1. With this patch: exit code 0, `All tests completed successfully`, 205 `Completed tests` lines, no `!!!` lines.
   2. With only the `blockContext` argument in `CallbackMaxSizeEnforcer` changed back to `context` (the tests kept): exit code 1; the two-block times case fails 2 checks, the one-time-null case 2 checks and the rounding case 4 checks. The case with both times null passes on the old code too, because it guards that the fix does not invent a time.
 
-### P009: WASAPI callbacks carry device times
+### P009.2: WASAPI callbacks carry device times
+
+**P009.2:** Only successful `ReleaseBuffer` calls advance the output frame count, including startup silence. Failed acquisition/release and an unwritten tail lose correspondence. Native startup and priming finish before the writer thread starts, preventing competing buffer acquisitions on reopen.
+
+P009.1 (lynco-8.0.12.6 to .9): Forwarded native observations with render-loss tracking. Replaced by P009.2 in the candidate series: failed releases must not advance the frame count.
 
 - **Files:** `modules/juce_audio_devices/native/juce_WASAPI_windows.cpp`
 - **Changes:** fills `hostTimeNs` and `inputHostTimeNs` (P007) in the WASAPI backend, in ns on the QPC timeline.

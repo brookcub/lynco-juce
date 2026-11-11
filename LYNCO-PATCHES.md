@@ -367,3 +367,27 @@ P013.1 (lynco-8.0.12.6 to .9): Forwarded native observations but allowed the lat
   The suite covers direct stop/close, repeated closure, callback-visible state,
   recursive lifecycle calls, destruction, replacement, and existing P016 failure
   and recovery cases. Other Android devices and versions were not qualified.
+
+
+### P022: ALSA forwards device timestamps
+
+**Files:** `modules/juce_audio_devices/native/juce_ALSA_linux.cpp` (`ALSADevice`, `ALSAThread::run`); `audio_io/juce_CallbackTimeHelpers.cpp` (`getAlsaTimestamp`).
+
+**Why:** A direct ALSA PCM reports, in one `snd_pcm_status` call, how many frames are available and the time of the hardware pointer update they belong to. That is a native observation of the device ring that no other JUCE path exposes. Forwarding it lets a consumer relate the device's own timeline to the callback's buffer without estimating latency.
+
+**Contract:**
+- Roles: `inputStream` and `outputStream`, each from its own PCM. `processingCycle` and `hostTimeNs` stay absent/stock (`hostTimeNs` is `nullptr`).
+- Native source: `snd_pcm_status` -> `avail` and `htstamp`, in one call (one coherent observation). Reference point: the frame at the hardware pointer, expressed against the application cursor (frames the application has read from, or written to, that PCM since it was opened). Observation, not prediction.
+- Capture: the reading is taken right after the buffer is read, so the pointer is at `framesRead + avail` and the buffer began at `framesRead - numSamples`; the offset is `avail + numSamples` (>= 0). Playback: the reading is taken right before the buffer is written, so the pointer is at `framesWritten - (ring - avail)` and the buffer begins at `framesWritten`; the offset is `-(ring - avail)` (in (-ring, 0]). `ring` is the hardware buffer size.
+- Clock: `tstamp_mode` is set to ENABLE and `tstamp_type` to `SND_PCM_TSTAMP_TYPE_MONOTONIC` when the PCM is configured, then read back from the PCM's software parameters. Only if it reads back MONOTONIC are readings forwarded (SPEC ruling 7: one configured type; otherwise the role is absent). CLOCK_MONOTONIC is JUCE's clock on Linux, so seconds and nanoseconds convert to `timeNs` exactly (`s * 1e9 + ns`, no rounding).
+- Absent when: the PCM is not a direct hardware PCM (`snd_pcm_type != SND_PCM_TYPE_HW`: `default`, `plughw`, `dmix`, `plug`, ... may convert rates or share the ring, so no application-frame association exists); the state is not RUNNING (before start, after an xrun, after recovery until the stream runs again); the status time is zero (not stamped); `avail` is outside `[0, ring]`; for capture, the latest read returned fewer than `numSamples` frames or an error.
+- `nativeFlags` is always 0: ALSA's status carries no qualification that maps to the interface flags.
+- Lifecycle: the application cursor starts at 0 when the PCM is opened (each `open` of the device creates new `ALSADevice` objects), so nothing crosses a stop/start.
+- Real-time cost: one `snd_pcm_status` ioctl per role per callback, on the stack.
+
+**Verification:** Windows `UnitTestRunner --category=Audio`: suite `ALSA device timestamps` 5 of 5 cases pass. WSL Ubuntu (ALSA and JACK enabled): same suite 5 of 5. On the whole .6 series (Windows, Release): the same suite passes, whole run 288 of 288. `snd-aloop` is not available in the WSL kernel (6.18.33.2-microsoft-standard-WSL2 ships no module), so no loopback run was made here.
+
+**Limits:** Only `hw:` devices; a plugin device never reports, even where its slave is a hardware PCM. Short reads/writes after an xrun make the affected callbacks absent. The status `tstamp` is the time of the last hardware pointer update (interrupt-driven for most drivers); its precision is the driver's.
+
+New in .6.
+

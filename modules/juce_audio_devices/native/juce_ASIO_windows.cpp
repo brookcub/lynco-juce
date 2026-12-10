@@ -730,7 +730,7 @@ public:
 
     void timerCallback() override
     {
-        if (! insideControlPanelModalLoop)
+        if (! insideControlPanelModalLoop && ! ScopedAudioDeviceChange::isActive())
         {
             stopTimer();
             JUCE_ASIO_LOG ("restart request!");

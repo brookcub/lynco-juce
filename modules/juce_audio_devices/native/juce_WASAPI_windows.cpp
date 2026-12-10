@@ -1958,6 +1958,7 @@ private:
     CriticalSection startStopLock;
 
     BigInteger lastKnownInputChannels, lastKnownOutputChannels;
+    AudioDeviceChangePostponer postponedRestart { [this] { handleAsyncUpdate(); } };
 
     //==============================================================================
     bool createDevices()
@@ -2004,6 +2005,9 @@ private:
     //==============================================================================
     void handleAsyncUpdate() override
     {
+        if (postponedRestart.postpone())
+            return;
+
         auto closeDevices = [this]
         {
             close();
@@ -2148,6 +2152,7 @@ public:
 
 private:
     DeviceChangeDetector deviceChangeDetector { L"Windows Audio", [this] { systemDeviceChanged(); } };
+    AudioDeviceChangePostponer postponedListChange { [this] { systemDeviceChanged(); } };
     WASAPIDeviceMode deviceMode;
     bool hasScanned = false;
     ComSmartPtr<IMMDeviceEnumerator> enumerator;
@@ -2284,6 +2289,9 @@ private:
     //==============================================================================
     void systemDeviceChanged()
     {
+        if (postponedListChange.postpone())
+            return;
+
         const auto newDevices = scan();
 
         if (std::exchange (devices, newDevices) != newDevices)

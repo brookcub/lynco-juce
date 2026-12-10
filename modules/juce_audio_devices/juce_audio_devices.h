@@ -244,6 +244,7 @@ namespace juce
     };
 }
 
+#include "audio_io/juce_ScopedAudioDeviceChange.h"
 #include "audio_io/juce_AudioIODevice.h"
 #include "audio_io/juce_AudioIODeviceType.h"
 #include "audio_io/juce_SystemAudioVolume.h"

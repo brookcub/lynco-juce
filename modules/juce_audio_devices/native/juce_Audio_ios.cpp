@@ -1384,8 +1384,11 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
 
     void handleAsyncUpdate() override
     {
-        restart();
+        if (! postponedRestart.postpone())
+            restart();
     }
+
+    AudioDeviceChangePostponer postponedRestart { [this] { handleAsyncUpdate(); } };
 
     void handleStreamFormatChange()
     {

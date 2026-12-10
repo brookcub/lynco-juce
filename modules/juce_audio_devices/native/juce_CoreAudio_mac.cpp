@@ -1226,6 +1226,10 @@ private:
     //==============================================================================
     void timerCallback() override
     {
+        // The timer keeps running, so this is tried again after the change.
+        if (ScopedAudioDeviceChange::isActive())
+            return;
+
         JUCE_COREAUDIOLOG ("Device changed");
 
         stopTimer();
@@ -1526,6 +1530,10 @@ private:
 
     void timerCallback() override
     {
+        // The timer keeps running, so this is tried again after the change.
+        if (ScopedAudioDeviceChange::isActive())
+            return;
+
         stopTimer();
 
         stopWithPendingCallback();
@@ -1839,6 +1847,10 @@ private:
 
     void timerCallback() override
     {
+        // The timer keeps running, so this is tried again after the change.
+        if (ScopedAudioDeviceChange::isActive())
+            return;
+
         stopTimer();
 
         restart (previousCallback);
@@ -2398,6 +2410,9 @@ public:
 
     void audioDeviceListChanged()
     {
+        if (postponedListChange.postpone())
+            return;
+
         scanForDevices();
         callDeviceChangeListeners();
     }
@@ -2406,6 +2421,7 @@ public:
 private:
     StringArray inputDeviceNames, outputDeviceNames;
     Array<AudioDeviceID> inputIds, outputIds;
+    AudioDeviceChangePostponer postponedListChange { [this] { audioDeviceListChanged(); } };
 
     bool hasScanned = false;
 

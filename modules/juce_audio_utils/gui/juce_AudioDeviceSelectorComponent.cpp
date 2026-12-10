@@ -227,6 +227,10 @@ public:
         deviceManager.addChangeListener (this);
         selector.onChange = [&]
         {
+            // A notification queued before the change can arrive during it; the refresh afterwards makes up for it.
+            if (parent.deviceChangeRunning)
+                return;
+
             const auto selectedId = selector.getSelectedId();
             jassert (selectedId != 0);
 
@@ -1421,6 +1425,12 @@ public:
             // A refresh of the MIDI output list removes this item.
             auto* midiOutputs = dynamic_cast<ComboBox*> (findControl<Component> (*selector, "MIDI Output:")->getChildComponent (0));
             midiOutputs->addItem ("Not refreshed", 1000);
+
+            // Queued now, delivered during the change. Needs a MIDI output on this machine.
+            if (MidiOutput::getAvailableDevices().isEmpty())
+                logMessage ("No MIDI output: the queued MIDI choice isn't tested");
+            else
+                midiOutputs->setSelectedId (1, sendNotificationAsync);
             fakes.blockOpens = true;
 
             choose (*selector, "Output:", "B");
@@ -1439,6 +1449,7 @@ public:
             expect (! selector->isEnabled());
             expectEquals (fakes.messageThreadQueries.load(), 0);
             expect (midiOutputs->indexOfItemId (1000) >= 0);
+            expect (manager.getDefaultMidiOutputIdentifier().isEmpty());
 
             fakes.blockOpens = false;
             fakes.openGate.signal();
@@ -1446,6 +1457,7 @@ public:
 
             expect (selector->isEnabled());
             expect (midiOutputs->indexOfItemId (1000) < 0);
+            expectEquals (midiOutputs->getSelectedId(), -1);
             expectEquals (fakes.messageThreadQueries.load(), 0);
             expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("B"));
             expectEquals (findControl<ComboBox> (*selector, "Output:")->getText(), String ("B"));

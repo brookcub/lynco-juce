@@ -453,9 +453,14 @@ private:
         }
 
     private:
-        void handleAsyncUpdate() override { ref.updateActivePorts(); }
+        void handleAsyncUpdate() override
+        {
+            if (! postponedUpdate.postpone())
+                ref.updateActivePorts();
+        }
 
         JackAudioIODevice& ref;
+        AudioDeviceChangePostponer postponedUpdate { [this] { handleAsyncUpdate(); } };
     };
 
     //==============================================================================

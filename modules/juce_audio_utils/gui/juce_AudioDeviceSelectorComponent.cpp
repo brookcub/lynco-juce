@@ -221,8 +221,8 @@ class AudioDeviceSelectorComponent::MidiOutputSelector final : public Component,
                                                                private ChangeListener
 {
 public:
-    explicit MidiOutputSelector (AudioDeviceManager& dm)
-        : deviceManager (dm)
+    explicit MidiOutputSelector (AudioDeviceSelectorComponent& p)
+        : parent (p), deviceManager (p.deviceManager)
     {
         deviceManager.addChangeListener (this);
         selector.onChange = [&]
@@ -247,7 +247,6 @@ public:
 
     void resized() final { selector.setBounds (getLocalBounds()); }
 
-private:
     void updateListOfDevices()
     {
         selector.clear();
@@ -267,9 +266,16 @@ private:
         }
     }
 
-    void changeListenerCallback (ChangeBroadcaster*) final { updateListOfDevices(); }
+private:
+    void changeListenerCallback (ChangeBroadcaster*) final
+    {
+        // Refreshing can set the manager's MIDI output, which restarts the audio callbacks.
+        if (! parent.deviceChangeRunning)
+            updateListOfDevices();
+    }
 
     ComboBox selector;
+    AudioDeviceSelectorComponent& parent;
     AudioDeviceManager& deviceManager;
 };
 
@@ -1121,7 +1127,7 @@ AudioDeviceSelectorComponent::AudioDeviceSelectorComponent (AudioDeviceManager& 
 
     if (showMidiOutputSelector)
     {
-        midiOutputSelector = std::make_unique<MidiOutputSelector> (deviceManager);
+        midiOutputSelector = std::make_unique<MidiOutputSelector> (*this);
         addAndMakeVisible (midiOutputSelector.get());
 
         midiOutputLabel = std::make_unique<Label> ("lm", TRANS ("MIDI Output:"));
@@ -1251,7 +1257,12 @@ void AudioDeviceSelectorComponent::finishDeviceChange (const String& error)
             panel->updateAllControls();
 
         if (std::exchange (safeThis->deviceChangeRunning, false))
+        {
             safeThis->setEnabled (true);
+
+            if (safeThis->midiOutputSelector != nullptr)
+                safeThis->midiOutputSelector->updateListOfDevices();
+        }
     });
 
     if (error.isNotEmpty())
@@ -1345,7 +1356,7 @@ public:
         EventRecorder events;
         manager.addAudioCallback (&events);
 
-        auto selector = std::make_unique<AudioDeviceSelectorComponent> (manager, 0, 2, 0, 2, false, false, false, false);
+        auto selector = std::make_unique<AudioDeviceSelectorComponent> (manager, 0, 2, 0, 2, false, true, false, false);
         selector->setSize (500, 600);
 
         std::thread worker;
@@ -1369,7 +1380,7 @@ public:
                     fakes.changeRunning = false;
                     changeFinished = true;
                     lastError = error;
-                    done ({}); // the error isn't passed on, so that no alert window opens during the test
+                    done (error);
                 });
             });
         };
@@ -1380,11 +1391,36 @@ public:
             pumpFor (50); // the selector's refresh is posted
         };
 
-        beginTest ("Switching device keeps the message thread running and the selector off the manager");
+        beginTest ("Without runDeviceChange, changes run at once on the message thread");
         {
             expect (initialiseError.isEmpty());
+            auto hook = std::exchange (selector->runDeviceChange, nullptr);
+
+            choose (*selector, "Output:", "B");
+            expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("B"));
+            expect (selector->isEnabled());
+            pumpFor (50);
+            expectEquals (findControl<ComboBox> (*selector, "Output:")->getText(), String ("B"));
+
+            const auto newRate = manager.getAudioDeviceSetup().sampleRate == 48000.0 ? 44100 : 48000;
+            findControl<ComboBox> (*selector, "Sample rate:")->setSelectedId (newRate, sendNotificationSync);
+            expectEquals (manager.getAudioDeviceSetup().sampleRate, (double) newRate);
+            pumpFor (50);
+
+            choose (*selector, "Output:", "A");
+            expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("A"));
+            expect (! worker.joinable());
+            selector->runDeviceChange = std::move (hook);
+        }
+
+        beginTest ("Switching device keeps the message thread running and the selector off the manager");
+        {
             pumpFor (50);
             events.clear();
+
+            // A refresh of the MIDI output list removes this item.
+            auto* midiOutputs = dynamic_cast<ComboBox*> (findControl<Component> (*selector, "MIDI Output:")->getChildComponent (0));
+            midiOutputs->addItem ("Not refreshed", 1000);
             fakes.blockOpens = true;
 
             choose (*selector, "Output:", "B");
@@ -1402,12 +1438,14 @@ public:
 
             expect (! selector->isEnabled());
             expectEquals (fakes.messageThreadQueries.load(), 0);
+            expect (midiOutputs->indexOfItemId (1000) >= 0);
 
             fakes.blockOpens = false;
             fakes.openGate.signal();
             finishChange();
 
             expect (selector->isEnabled());
+            expect (midiOutputs->indexOfItemId (1000) < 0);
             expectEquals (fakes.messageThreadQueries.load(), 0);
             expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("B"));
             expectEquals (findControl<ComboBox> (*selector, "Output:")->getText(), String ("B"));
@@ -1441,6 +1479,21 @@ public:
             finishChange();
 
             expectEquals (lastError, String ("Broken can't open"));
+            auto* alert = dynamic_cast<AlertWindow*> (ModalComponentManager::getInstance()->getModalComponent (0));
+            expect (alert != nullptr, "the error is shown");
+
+            if (alert != nullptr)
+            {
+                const auto& parts = alert->getChildren();
+                expect (std::any_of (parts.begin(), parts.end(), [&] (auto* c)
+                {
+                    auto* label = dynamic_cast<Label*> (c);
+                    return label != nullptr && label->getText().contains (lastError);
+                }));
+                alert->exitModalState (0);
+                pumpFor (50);
+            }
+
             expect (selector->isEnabled());
             expect (manager.getCurrentAudioDevice() == nullptr);
             expectEquals (findControl<ComboBox> (*selector, "Output:")->getSelectedId(), -1);
@@ -1471,9 +1524,21 @@ public:
             expect (selector->isEnabled());
         }
 
-        beginTest ("Changing the device type opens that type's device");
+        beginTest ("Changing the device type opens that type's device, and the selector waits for it");
         {
+            fakes.blockOpens = true;
+            fakes.openStarted = false;
+
             choose (*selector, "Audio device type:", "Other");
+            expect (pumpUntil ([&] { return fakes.openStarted.load(); }, 2000), "the open started");
+
+            manager.sendChangeMessage();
+            pumpFor (50);
+            expect (findControl<ComboBox> (*selector, "Output:") == nullptr);
+            expectEquals (fakes.messageThreadQueries.load(), 0);
+
+            fakes.blockOpens = false;
+            fakes.openGate.signal();
             finishChange();
 
             expectEquals (manager.getCurrentAudioDeviceType(), String ("Other"));

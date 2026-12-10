@@ -100,12 +100,14 @@ public:
 
         Set it to run the change elsewhere, so that a slow device doesn't block the message thread. Call
         `change` once, then call `done` on the message thread with the String it returned (an error, or
-        empty). Until `done` is called the selector is disabled and doesn't query the manager's audio
-        setup, and nothing else may use the manager either, because it isn't thread-safe. The manager's
-        change messages still arrive while the change runs, so other listeners must not query it until
-        then. The device types' own device-list notifications (a device plugged in or removed) also
-        arrive on the message thread and make the manager read and reopen its device; one that arrives
-        during a change races with it. If the selector is deleted first, calling `done` does nothing.
+        empty). To refuse a change, call `done` with an error and don't call `change`.
+
+        Until `done` is called the selector is disabled and doesn't query the manager's audio setup, and
+        nothing else may use the manager either, because it isn't thread-safe. The manager's change
+        messages still arrive while the change runs, so other listeners must not query it until then.
+        Device-list notifications (an audio or MIDI device plugged in or removed) also arrive on the
+        message thread and can make the manager read or reopen its device; one that arrives during a
+        change races with it. If the selector is deleted first, calling `done` does nothing.
     */
     std::function<void (std::function<String()> change, std::function<void (const String& error)> done)> runDeviceChange;
 

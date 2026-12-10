@@ -1206,6 +1206,10 @@ void AudioDeviceSelectorComponent::childBoundsChanged (Component* child)
 
 void AudioDeviceSelectorComponent::updateDeviceType()
 {
+    // As for the MIDI output, a notification queued before the change can arrive during it.
+    if (deviceChangeRunning)
+        return;
+
     if (auto* type = deviceManager.getAvailableDeviceTypes() [deviceTypeDropDown->getSelectedId() - 1])
     {
         audioDeviceSettingsComp.reset();
@@ -1431,6 +1435,9 @@ public:
                 logMessage ("No MIDI output: the queued MIDI choice isn't tested");
             else
                 midiOutputs->setSelectedId (1, sendNotificationAsync);
+
+            auto* types = findControl<ComboBox> (*selector, "Audio device type:");
+            types->setSelectedId (2, sendNotificationAsync);
             fakes.blockOpens = true;
 
             choose (*selector, "Output:", "B");
@@ -1450,6 +1457,7 @@ public:
             expectEquals (fakes.messageThreadQueries.load(), 0);
             expect (midiOutputs->indexOfItemId (1000) >= 0);
             expect (manager.getDefaultMidiOutputIdentifier().isEmpty());
+            expect (findControl<ComboBox> (*selector, "Output:") != nullptr, "a queued type choice leaves the panel alone");
 
             fakes.blockOpens = false;
             fakes.openGate.signal();
@@ -1458,6 +1466,8 @@ public:
             expect (selector->isEnabled());
             expect (midiOutputs->indexOfItemId (1000) < 0);
             expectEquals (midiOutputs->getSelectedId(), -1);
+            expectEquals (types->getText(), String ("Fake"));
+            expectEquals (manager.getCurrentAudioDeviceType(), String ("Fake"));
             expectEquals (fakes.messageThreadQueries.load(), 0);
             expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("B"));
             expectEquals (findControl<ComboBox> (*selector, "Output:")->getText(), String ("B"));

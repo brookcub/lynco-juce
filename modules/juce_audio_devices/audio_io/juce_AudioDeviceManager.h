@@ -528,6 +528,8 @@ private:
     {
         midiDeviceListChanged();
     });
+    AudioDeviceChangePostponer postponedAudioListChange { [this] { audioDeviceListChanged(); } },
+                               postponedMidiListChange  { [this] { midiDeviceListChanged(); } };
 
     struct MidiCallbackInfo
     {

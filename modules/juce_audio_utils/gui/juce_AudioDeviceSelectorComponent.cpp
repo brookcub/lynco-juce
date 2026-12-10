@@ -1242,8 +1242,13 @@ void AudioDeviceSelectorComponent::submitDeviceChange (std::function<String()> c
     deviceChangeRunning = true;
     setEnabled (false);
 
-    runDeviceChange (std::move (change), [safeThis = SafePointer<AudioDeviceSelectorComponent> (this)] (const String& error)
+    // Held by the callback, because the change goes on if this selector is deleted.
+    auto scope = std::make_shared<std::optional<ScopedAudioDeviceChange>> (std::in_place);
+
+    runDeviceChange (std::move (change), [scope, safeThis = SafePointer<AudioDeviceSelectorComponent> (this)] (const String& error)
     {
+        scope->reset();
+
         if (safeThis != nullptr)
             safeThis->finishDeviceChange (error);
     });
@@ -1358,7 +1363,8 @@ public:
         Fakes fakes;
         AudioDeviceManager manager;
         manager.addAudioDeviceType (std::make_unique<FakeType> (fakes, "Fake", StringArray { "A", "B", "Broken" }));
-        manager.addAudioDeviceType (std::make_unique<FakeType> (fakes, "Other", StringArray { "C", "D" }));
+        auto* otherType = new FakeType (fakes, "Other", StringArray { "C", "D" });
+        manager.addAudioDeviceType (std::unique_ptr<AudioIODeviceType> (otherType));
         const auto initialiseError = manager.initialise (2, 2, nullptr, false);
 
         EventRecorder events;
@@ -1569,6 +1575,30 @@ public:
             expectEquals (fakes.messageThreadQueries.load(), 0);
         }
 
+        beginTest ("A device unplugged while it opens is replaced after the change, not during it");
+        {
+            fakes.blockOpens = true;
+            fakes.openStarted = false;
+
+            choose (*selector, "Output:", "D");
+            expect (pumpUntil ([&] { return fakes.openStarted.load(); }, 2000), "the open started");
+
+            fakes.blockOpens = false; // D's open still waits at the gate
+            otherType->setDevices ({ "C" });
+            pumpFor (150);
+            expect (! fakes.deletedDuringOpen);
+            expectEquals (fakes.messageThreadQueries.load(), 0);
+
+            fakes.openGate.signal();
+            finishChange();
+
+            expect (pumpUntil ([&] { return manager.getAudioDeviceSetup().outputDeviceName == "C"; }, 2000), "the manager falls back");
+            pumpFor (50);
+            expectEquals (findControl<ComboBox> (*selector, "Output:")->getText(), String ("C"));
+            otherType->setDevices ({ "C", "D" });
+            pumpFor (50);
+        }
+
         beginTest ("Deleting the selector during a change is safe");
         {
             fakes.blockOpens = true;
@@ -1578,9 +1608,11 @@ public:
             expect (pumpUntil ([&] { return fakes.openStarted.load(); }, 2000), "the open started");
 
             selector.reset();
+            expect (ScopedAudioDeviceChange::isActive());
             fakes.blockOpens = false;
             fakes.openGate.signal();
             expect (pumpUntil ([&] { return changeFinished; }, 5000), "the change finished");
+            expect (! ScopedAudioDeviceChange::isActive());
 
             expectEquals (manager.getAudioDeviceSetup().outputDeviceName, String ("D"));
         }
@@ -1595,7 +1627,7 @@ private:
         // Counts calls into the fake devices made on the message thread while a change is running.
         void noteQuery() { if (changeRunning && MessageManager::existsAndIsCurrentThread()) ++messageThreadQueries; }
 
-        std::atomic<bool> changeRunning { false }, blockOpens { false }, openStarted { false };
+        std::atomic<bool> changeRunning { false }, blockOpens { false }, openStarted { false }, deletedDuringOpen { false };
         std::atomic<int> messageThreadQueries { 0 };
         WaitableEvent openGate;
     };
@@ -1604,6 +1636,12 @@ private:
     {
         FakeDevice (Fakes& f, const String& deviceName, const String& typeName)
             : AudioIODevice (deviceName, typeName), fakes (f) {}
+
+        ~FakeDevice() override
+        {
+            if (opening)
+                fakes.deletedDuringOpen = true;
+        }
 
         StringArray getOutputChannelNames() override        { fakes.noteQuery(); return { "o1", "o2" }; }
         StringArray getInputChannelNames() override         { fakes.noteQuery(); return { "i1", "i2" }; }
@@ -1615,8 +1653,10 @@ private:
         {
             if (fakes.blockOpens)
             {
+                opening = true;
                 fakes.openStarted = true;
                 fakes.openGate.wait();
+                opening = false;
             }
 
             if (getName() == "Broken")
@@ -1661,6 +1701,7 @@ private:
         double sampleRate = 0;
         int bufferSize = 0;
         bool isDeviceOpen = false;
+        std::atomic<bool> opening { false };
     };
 
     struct FakeType final : public AudioIODeviceType
@@ -1679,8 +1720,15 @@ private:
             return new FakeDevice (fakes, outputName.isNotEmpty() ? outputName : inputName, getTypeName());
         }
 
+        // Devices being plugged in or removed.
+        void setDevices (StringArray names)
+        {
+            deviceNames = std::move (names);
+            callDeviceChangeListeners();
+        }
+
         Fakes& fakes;
-        const StringArray deviceNames;
+        StringArray deviceNames;
     };
 
     struct EventRecorder final : public AudioIODeviceCallback

@@ -105,9 +105,9 @@ public:
         Until `done` is called the selector is disabled and doesn't query the manager's audio setup, and
         nothing else may use the manager either, because it isn't thread-safe. The manager's change
         messages still arrive while the change runs, so other listeners must not query it until then.
-        Device-list notifications (an audio or MIDI device plugged in or removed) also arrive on the
-        message thread and can make the manager read or reopen its device; one that arrives during a
-        change races with it. If the selector is deleted first, calling `done` does nothing.
+        The system's device notifications (a device plugged in or removed, or its settings changed) are
+        handled after `done`; see ScopedAudioDeviceChange. If the selector is deleted first, still call
+        `done`: it lets them through again.
     */
     std::function<void (std::function<String()> change, std::function<void (const String& error)> done)> runDeviceChange;
 

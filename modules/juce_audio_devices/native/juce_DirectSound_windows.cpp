@@ -1286,11 +1286,15 @@ public:
 
 private:
     DeviceChangeDetector detector { L"DirectSound", [this] { systemDeviceChanged(); } };
+    AudioDeviceChangePostponer postponedListChange { [this] { systemDeviceChanged(); } };
     DSoundDeviceList deviceList;
     bool hasScanned = false;
 
     void systemDeviceChanged()
     {
+        if (postponedListChange.postpone())
+            return;
+
         DSoundDeviceList newList;
         newList.scan();
 

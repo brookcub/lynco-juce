@@ -299,6 +299,9 @@ void AudioDeviceManager::updateCurrentSetup()
 
 void AudioDeviceManager::audioDeviceListChanged()
 {
+    if (postponedAudioListChange.postpone())
+        return;
+
     bool ownerHandledListChange = false;
 
     {
@@ -384,6 +387,9 @@ void AudioDeviceManager::audioDeviceListChanged()
 
 void AudioDeviceManager::midiDeviceListChanged()
 {
+    if (postponedMidiListChange.postpone())
+        return;
+
     openLastRequestedMidiDevices (midiDeviceInfosFromXml, defaultMidiOutputDeviceInfo);
     sendChangeMessage();
 }

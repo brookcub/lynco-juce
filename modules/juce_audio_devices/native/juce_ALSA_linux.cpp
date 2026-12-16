@@ -391,13 +391,10 @@ public:
             if (numDone == -(EPIPE))
                 underrunCount++;
 
-            if (JUCE_ALSA_FAILED (snd_pcm_recover (handle, (int) numDone, 1 /* silent */)))
+            if (JUCE_ALSA_FAILED (recover ((int) numDone, 1 /* silent */)))
                 return false;
         }
-        else
-        {
-            framesTransferred += numDone;
-        }
+        noteWrite (numDone, numSamples);
 
         if (numDone < numSamples)
             JUCE_ALSA_LOG ("Did not write all samples: numDone: " << numDone << ", numSamples: " << numSamples);
@@ -423,7 +420,7 @@ public:
                 if (num == -(EPIPE))
                     overrunCount++;
 
-                if (JUCE_ALSA_FAILED (snd_pcm_recover (handle, (int) num, 1 /* silent */)))
+                if (JUCE_ALSA_FAILED (recover ((int) num, 1 /* silent */)))
                     return false;
             }
 
@@ -432,7 +429,7 @@ public:
                 JUCE_ALSA_LOG ("Did not read all samples: num: " << num << ", numSamples: " << numSamples);
 
             for (int i = 0; i < numChannelsRunning; ++i)
-                converter->convertSamples (data[i], 0, scratch.getData(), i, numSamples);
+                converter->convertSamples (data[i], 0, scratch.getData(), i, numInputFrames);
         }
         else
         {
@@ -444,7 +441,7 @@ public:
                 if (num == -(EPIPE))
                     overrunCount++;
 
-                if (JUCE_ALSA_FAILED (snd_pcm_recover (handle, (int) num, 1 /* silent */)))
+                if (JUCE_ALSA_FAILED (recover ((int) num, 1 /* silent */)))
                     return false;
             }
 
@@ -452,9 +449,11 @@ public:
                 JUCE_ALSA_LOG ("Did not read all samples: num: " << num << ", numSamples: " << numSamples);
 
             for (int i = 0; i < numChannelsRunning; ++i)
-                converter->convertSamples (data[i], data[i], numSamples);
+                converter->convertSamples (data[i], data[i], numInputFrames);
         }
 
+        for (int i = 0; i < numChannelsRunning; ++i)
+            inputChannelBuffer.clear (i, numInputFrames, numSamples - numInputFrames);
         return true;
     }
 
@@ -463,6 +462,18 @@ public:
     String error;
     int bitDepth, numChannelsRunning, latency;
     int underrunCount = 0, overrunCount = 0;
+    int numInputFrames = 0;
+    uint32_t inputFlags = 0;
+    bool outputDiscontinuity = false;
+
+    int recover (int errorCode, int silent)
+    {
+        if (isInput)
+            inputFlags |= AudioIODeviceCallbackContext::inputDiscontinuity;
+        else
+            outputDiscontinuity = true;
+        return snd_pcm_recover (handle, errorCode, silent);
+    }
 
 private:
     //==============================================================================
@@ -475,9 +486,23 @@ private:
     snd_pcm_uframes_t ringFrames = 0;
     bool monotonicTimestamps = false;
 
+    friend class ALSATransferTests;
+
+    void noteWrite (snd_pcm_sframes_t numWritten, int numWanted) noexcept
+    {
+        if (numWritten != numWanted)
+            outputDiscontinuity = true;
+        if (numWritten > 0)
+            framesTransferred += numWritten;
+    }
+
     void noteRead (snd_pcm_sframes_t numRead, int numWanted) noexcept
     {
         lastTransferWasFull = (numRead == numWanted);
+        numInputFrames = (int) jlimit<snd_pcm_sframes_t> (0, numWanted, numRead);
+        inputFlags |= numRead < 0 ? uint32_t (AudioIODeviceCallbackContext::inputReadError) : 0u;
+        if (numRead == -EPIPE || numRead == -ESTRPIPE)
+            inputFlags |= AudioIODeviceCallbackContext::inputDiscontinuity;
 
         if (numRead > 0)
             framesTransferred += numRead;
@@ -592,6 +617,46 @@ private:
 };
 
 //==============================================================================
+#if JUCE_UNIT_TESTS
+class ALSATransferTests final : public UnitTest
+{
+public:
+    ALSATransferTests() : UnitTest ("ALSA transfer coverage", UnitTestCategories::audio) {}
+
+    void runTest() override
+    {
+        beginTest ("Recovery before a successful input read preserves the gap");
+        ALSADevice input ("null", true);
+        expect (input.setParameters (48000, 1, 240));
+        AudioBuffer<float> buffer (1, 240);
+        expect (input.recover (-EPIPE, 1) >= 0);
+        expect (input.readFromInputDevice (buffer, 240));
+        expectEquals (input.numInputFrames, 240);
+        expect ((input.inputFlags & AudioIODeviceCallbackContext::inputDiscontinuity) != 0);
+        input.inputFlags = 0; // The consumer acknowledges the delivered context.
+        expect (input.readFromInputDevice (buffer, 240));
+        expectEquals ((int) input.inputFlags, 0);
+
+        beginTest ("Partial and failed output writes report loss and count only accepted frames");
+        ALSADevice output ("null", false);
+        for (const auto written : { 240, 120, 0, -EPIPE })
+        {
+            output.outputDiscontinuity = false;
+            const auto previous = output.framesTransferred;
+            output.noteWrite (written, 240);
+            expectEquals (output.framesTransferred - previous, (int64_t) jmax (0, written));
+            expect (output.outputDiscontinuity == (written != 240));
+        }
+        output.outputDiscontinuity = false;
+        expect (output.setParameters (48000, 1, 240));
+        expect (output.recover (-EPIPE, 1) >= 0);
+        expect (output.outputDiscontinuity);
+    }
+};
+static ALSATransferTests alsaTransferTests;
+#endif
+
+
 class ALSAThread final : public Thread
 {
 public:
@@ -799,7 +864,7 @@ public:
                     auto avail = snd_pcm_avail_update (inputDevice->handle);
 
                     if (avail < 0)
-                        JUCE_ALSA_FAILED (snd_pcm_recover (inputDevice->handle, (int) avail, 0));
+                        JUCE_ALSA_FAILED (inputDevice->recover ((int) avail, 0));
                 }
 
                 audioIoInProgress = true;
@@ -830,6 +895,10 @@ public:
                     AudioIODeviceCallbackContext context;
                     context.inputStream  = inputStamp.has_value()  ? &*inputStamp  : nullptr;
                     context.outputStream = outputStamp.has_value() ? &*outputStamp : nullptr;
+                    context.inputRange = Range<int> (0, inputDevice != nullptr ? inputDevice->numInputFrames : 0);
+                    context.inputFlags = inputDevice != nullptr ? std::exchange (inputDevice->inputFlags, 0u) : 0u;
+                    if (outputDevice != nullptr && std::exchange (outputDevice->outputDiscontinuity, false))
+                        context.outputDiscontinuity = Range<int> (-bufferSize, 0);
 
                     callback->audioDeviceIOCallbackWithContext (inputChannelDataForCallback.getRawDataPointer(),
                                                                 inputChannelDataForCallback.size(),
@@ -855,7 +924,7 @@ public:
                 auto avail = snd_pcm_avail_update (outputDevice->handle);
 
                 if (avail < 0)
-                    JUCE_ALSA_FAILED (snd_pcm_recover (outputDevice->handle, (int) avail, 0));
+                    JUCE_ALSA_FAILED (outputDevice->recover ((int) avail, 0));
 
                 audioIoInProgress = true;
 

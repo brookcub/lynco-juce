@@ -136,6 +136,15 @@ public:
             blockContext.outputStream = shifted (context.outputStream, outputStorage);
             blockContext.processingCycle = shifted (context.processingCycle, cycleStorage);
 
+            if (context.inputRange)
+                blockContext.inputRange = Range<int> (jlimit (0, blockLength, context.inputRange->getStart() - position),
+                                                      jlimit (0, blockLength, context.inputRange->getEnd() - position));
+            if (position != 0)
+            {
+                blockContext.inputFlags &= ~AudioIODeviceCallbackContext::inputDiscontinuity;
+                blockContext.outputDiscontinuity.reset();
+            }
+
             const auto addOffset = [position] (auto ptr) { return ptr + position; };
             std::transform (inputChannelData,  inputChannelData  + numInputChannels,  storedInputChannels .begin(), addOffset);
             std::transform (outputChannelData, outputChannelData + numOutputChannels, storedOutputChannels.begin(), addOffset);
@@ -1785,12 +1794,6 @@ public:
             manager.removeAudioCallback (&callback);
         }
 
-        // Acceptance tests for P008.1 (the enforcer's split blocks). Builders do not edit them.
-        // A split block that starts k samples into the device's callback sees each role's
-        // observation unchanged in time and flags, with its offset k smaller; the expected offsets
-        // below are that subtraction, worked by hand. hostTimeNs is upstream JUCE 8.0.12's: the
-        // enforcer passed the device's context to every block unchanged.
-
         beginTest ("Splitting drops only unrepresentable timestamp associations");
         {
             constexpr auto minimum = std::numeric_limits<int64_t>::min();
@@ -1806,6 +1809,83 @@ public:
                 expect (! blocks[2].input && ! blocks[2].output && ! blocks[2].cycle);
             }
         }
+
+        beginTest ("Input coverage survives actual callback splitting independently of timestamps");
+        {
+            const AudioIODeviceTimestamp input { 0, 240, AudioIODeviceTimestamp::nativeReducedAccuracy };
+            const AudioIODeviceTimestamp output { 1'000'000, -1440, 0 };
+            const uint64_t host = 42;
+            for (const auto range : { std::optional<Range<int>> {}, std::optional (Range<int> (0, 0)),
+                                      std::optional (Range<int> (0, 160)), std::optional (Range<int> (80, 240)),
+                                      std::optional (Range<int> (0, 240)) })
+            {
+                AudioIODeviceCallbackContext context { &host, &input, &output, nullptr };
+                context.inputRange = range;
+                context.inputFlags = AudioIODeviceCallbackContext::inputDiscontinuity;
+                context.outputDiscontinuity = Range<int> (-320, 0);
+                for (int chunkSize = 1; chunkSize <= 240; ++chunkSize)
+                {
+                    const auto blocks = deliverOneCallback (48000.0, chunkSize, 240, context);
+                    int position = 0;
+                    for (const auto& block : blocks)
+                    {
+                        expect (block.inputRange.has_value() == range.has_value());
+                        if (range && block.inputRange)
+                            for (int frame = 0; frame < block.numSamples; ++frame)
+                                expect (block.inputRange->contains (frame) == range->contains (position + frame));
+                        expectEquals ((int) block.inputFlags, position == 0 ? (int) context.inputFlags : 0);
+                        expect (block.outputDiscontinuity == (position == 0 ? context.outputDiscontinuity : std::nullopt));
+                        expectTimestamp (block.input, { 0, 240 - position, AudioIODeviceTimestamp::nativeReducedAccuracy });
+                        expectTimestamp (block.output, { 1'000'000, -1440 - position, 0 });
+                        expect (block.host == host);
+                        position += block.numSamples;
+                    }
+                    expectEquals (position, 240);
+                }
+            }
+        }
+
+        beginTest ("Nested splits preserve coverage and do not repeat a discontinuity");
+        {
+            AudioIODeviceCallbackContext context;
+            context.inputRange = Range<int> (80, 160);
+            context.inputFlags = AudioIODeviceCallbackContext::inputReadError | AudioIODeviceCallbackContext::inputDiscontinuity;
+            context.outputDiscontinuity = Range<int> (-320, 0);
+            int start = 0, discontinuities = 0, outputGaps = 0, captured = 0;
+            for (const auto& outer : deliverOneCallback (48000.0, 120, 240, context))
+            {
+                AudioIODeviceCallbackContext child;
+                child.inputRange = outer.inputRange;
+                child.inputFlags = outer.inputFlags;
+                child.outputDiscontinuity = outer.outputDiscontinuity;
+                for (const auto& inner : deliverOneCallback (48000.0, 37, outer.numSamples, child))
+                {
+                    expect (! inner.input && ! inner.output);
+                    expect ((inner.inputFlags & AudioIODeviceCallbackContext::inputReadError) != 0);
+                    discontinuities += (inner.inputFlags & AudioIODeviceCallbackContext::inputDiscontinuity) != 0;
+                    outputGaps += inner.outputDiscontinuity.has_value();
+                    if (inner.outputDiscontinuity) expect (*inner.outputDiscontinuity == Range<int> (-320, 0));
+                    expect (inner.inputRange.has_value());
+                    if (inner.inputRange)
+                        for (int i = 0; i < inner.numSamples; ++i)
+                        {
+                            expect (inner.inputRange->contains (i) == context.inputRange->contains (start + i));
+                            captured += inner.inputRange->contains (i);
+                        }
+                    start += inner.numSamples;
+                }
+            }
+            expectEquals (discontinuities, 1);
+            expectEquals (outputGaps, 1);
+            expectEquals (captured, 80);
+            expectEquals (start, 240);
+        }
+
+        // Acceptance tests for P008.1 (the enforcer's split blocks). Builders do not edit them.
+        // A split block that starts k samples into the device's callback sees each role's
+        // observation unchanged in time and flags, with its offset k smaller; the expected offsets
+        // below are that subtraction, worked by hand. hostTimeNs is upstream JUCE 8.0.12's: the
+        // enforcer passed the device's context to every block unchanged.
 
         beginTest ("A split callback keeps each role's time and flags, and moves each offset by its block's start");
         {
@@ -2086,7 +2166,13 @@ private:
         StringArray getInputChannelNames()  override { return { "i1", "i2", "i3" }; }
 
         Array<double> getAvailableSampleRates() override { return { 44100.0, 48000.0 }; }
-        Array<int> getAvailableBufferSizes() override { return { 128, 256, 512 }; }
+        Array<int> getAvailableBufferSizes() override
+        {
+            Array<int> sizes;
+            for (int size = 1; size <= 512; ++size)
+                sizes.add (size);
+            return sizes;
+        }
         int getDefaultBufferSize() override { return 128; }
 
         String open (const BigInteger& inputs, const BigInteger& outputs, double sr, int bs) override
@@ -2251,6 +2337,9 @@ private:
         int numSamples = 0;
         std::optional<uint64_t> host;
         std::optional<AudioIODeviceTimestamp> input, output, cycle;
+        std::optional<Range<int>> inputRange;
+        uint32_t inputFlags = 0;
+        std::optional<Range<int>> outputDiscontinuity;
     };
 
     class TimeRecorder final : public AudioIODeviceCallback
@@ -2273,6 +2362,9 @@ private:
             block.input = copy (context.inputStream);
             block.output = copy (context.outputStream);
             block.cycle = copy (context.processingCycle);
+            block.inputRange = context.inputRange;
+            block.inputFlags = context.inputFlags;
+            block.outputDiscontinuity = context.outputDiscontinuity;
             blocks.push_back (block);
         }
 
@@ -2317,7 +2409,10 @@ private:
         manager.addAudioCallback (&recorder);
 
         if (auto* device = dynamic_cast<MockDevice*> (manager.getCurrentAudioDevice()))
+        {
+            expectEquals (device->getCurrentBufferSizeSamples(), bufferSize);
             device->deliver (numSamples, context);
+        }
         else
             expect (false);
 

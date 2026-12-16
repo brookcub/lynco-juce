@@ -1111,6 +1111,8 @@ private:
         const auto numInputChans  = (int) getChannels (inStream);
         const auto numOutputChans = (int) getChannels (outStream);
 
+        bool inputIsValid = true;
+
         // copy from input buffer to temporary buffer
         for (auto index = 0; index < numInputChans; ++index)
         {
@@ -1120,7 +1122,11 @@ private:
                            + (ptrdiff_t) sampleOffset;
 
             if (src.stride == 0) // if this is zero, info is invalid
+            {
+                inputIsValid = false;
+                std::fill_n (inStream->tempBuffers[(size_t) index], numSamplesInChunk, 0.0f);
                 continue;
+            }
 
             std::copy (src, src + (ptrdiff_t) numSamplesInChunk, inStream->tempBuffers[(size_t) index]);
         }
@@ -1142,7 +1148,8 @@ private:
             times.hostTimeNs.has_value()   ? &hostTimeNs : nullptr,
             times.inputStream.has_value()  ? &*times.inputStream  : nullptr,
             times.outputStream.has_value() ? &*times.outputStream : nullptr,
-            nullptr
+            nullptr,
+            inputIsValid ? std::optional (Range<int> (0, numInputChans > 0 ? (int) numSamplesInChunk : 0)) : std::nullopt
         };
 
         callback->audioDeviceIOCallbackWithContext (getTempBuffers (inStream),
@@ -1832,6 +1839,8 @@ private:
 
     // Which application frame the output device's stamps name; see CombinedOutputCorrespondence
     CallbackTimeHelpers::CombinedOutputCorrespondence outputCorrespondence;
+    std::atomic<bool> outputDiscontinuity { false };
+    int renderedFrames = 0; // At most one FIFO plus the last application block; owned by the input callback.
 
     BigInteger inputChannelsRequested, outputChannelsRequested;
     double sampleRateRequested = 44100;
@@ -1869,6 +1878,8 @@ private:
     {
         xruns.store (0);
         outputCorrespondence.reset();
+        outputDiscontinuity.store (false);
+        renderedFrames = 0;
         fifo.clear();
         scratchBuffer.clear();
 
@@ -1923,6 +1934,8 @@ private:
                                         : std::nullopt;
 
                 auto combinedContext = CallbackTimeHelpers::getCombinedCallbackContext (context);
+                if (outputDiscontinuity.exchange (false) && renderedFrames > 0)
+                    combinedContext.outputDiscontinuity = Range<int> (-renderedFrames, 0);
 
                 if (outputStream.has_value())
                     combinedContext.outputStream = &*outputStream;
@@ -1933,6 +1946,8 @@ private:
                                                             numActiveOutputChannels,
                                                             n,
                                                             combinedContext);
+                if (numActiveOutputChannels > 0)
+                    renderedFrames = jmin (renderedFrames, fifo.getNumSamples()) + n;
             }
             else
             {
@@ -1946,7 +1961,10 @@ private:
         writePos.compare_exchange_strong (currentWritePos, nextWritePos);
 
         if (currentWritePos == invalidSampleTime)
+        {
+            outputDiscontinuity.store (true);
             return;
+        }
 
         const auto readPos = outputWrapper.sampleTime.load();
 
@@ -2028,6 +2046,7 @@ private:
 
     void xrun() noexcept
     {
+        outputDiscontinuity.store (true);
         outputCorrespondence.reset();
 
         for (auto& d : getDeviceWrappers())

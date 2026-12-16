@@ -503,6 +503,7 @@ private:
 
                 AudioIODeviceCallbackContext context;
                 context.processingCycle = cycle.has_value() ? &*cycle : nullptr;
+                context.inputRange = Range<int> (0, numActiveInChans > 0 ? numSamples : 0);
 
                 callback->audioDeviceIOCallbackWithContext (inChans.getData(),
                                                             numActiveInChans,

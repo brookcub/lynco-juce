@@ -1604,7 +1604,8 @@ private:
                 }
 
                 // hostTimeNs stays empty, as in stock JUCE; the processing cycle is the driver's own time of this block
-                const AudioIODeviceCallbackContext context { nullptr, nullptr, nullptr, cycle.has_value() ? &*cycle : nullptr };
+                const AudioIODeviceCallbackContext context { nullptr, nullptr, nullptr, cycle.has_value() ? &*cycle : nullptr,
+                                                             Range<int> (0, numActiveInputChans > 0 ? samps : 0) };
 
                 currentCallback->audioDeviceIOCallbackWithContext (inBuffers.getData(),
                                                                    numActiveInputChans,

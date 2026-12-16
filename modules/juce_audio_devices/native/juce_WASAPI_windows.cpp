@@ -984,6 +984,28 @@ public:
         numFramesAdded += numFrames;
     }
 
+    void describeInput (int numQueued, int numWanted, AudioIODeviceCallbackContext& context) const noexcept
+    {
+        const auto padding = jmax (0, numWanted - numQueued);
+        context.inputRange = Range<int> (padding, numWanted);
+        const auto first = numFramesAdded - numQueued;
+        const auto end = first + jmin (numQueued, numWanted);
+
+        for (size_t i = 0; i < packets.size(); ++i)
+        {
+            const auto& packet = packets[(newest + packets.size() - i) % packets.size()];
+            if (packet.numFrames == 0 || packet.firstFrame < first)
+                break;
+            if (packet.firstFrame < end && (packet.nativeFlags & AudioIODeviceTimestamp::nativeDiscontinuity) != 0)
+            {
+                context.inputFlags |= AudioIODeviceCallbackContext::inputDiscontinuity;
+                // A single interval cannot describe a hole between two captured packets.
+                if (packet.firstFrame > first)
+                    context.inputRange.reset();
+            }
+        }
+    }
+
     /*  Called as a callback takes its input: numQueued frames are queued, and the callback's buffer
         of numWanted frames starts with max (0, numWanted - numQueued) frames of padding followed by
         the oldest queued frames. Forgets the frames taken, and returns the observation of the packet
@@ -1154,6 +1176,7 @@ public:
         queue = SingleThreadedAbstractFifo (reservoirSize);
         reservoir.setSize ((size_t) (queue.getSize() * bytesPerFrame), true);
         ledger.reset (queue.getSize());
+        inputReadFailed = false;
         xruns = 0;
 
         if (! check (client->Start()))
@@ -1187,8 +1210,16 @@ public:
         DWORD flags = 0;
         UINT64 qpcPosition = 0;
 
-        while (check (captureClient->GetBuffer (&inputData, &numSamplesAvailable, &flags, nullptr, &qpcPosition)) && numSamplesAvailable > 0)
+        for (;;)
         {
+            if (! check (captureClient->GetBuffer (&inputData, &numSamplesAvailable, &flags, nullptr, &qpcPosition)))
+            {
+                inputReadFailed = true;
+                return;
+            }
+            if (numSamplesAvailable == 0)
+                return;
+
             if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0)
                 xruns++;
 
@@ -1220,11 +1251,15 @@ public:
     }
 
     /** Returns the observation of the packet holding the first real sample copied, or nothing if it isn't known. */
-    std::optional<AudioIODeviceTimestamp> copyBuffersFromReservoir (float* const* destBuffers, const int numDestBuffers, const int bufferSize)
+    std::optional<AudioIODeviceTimestamp> copyBuffersFromReservoir (float* const* destBuffers, const int numDestBuffers, const int bufferSize,
+                                                                   AudioIODeviceCallbackContext& context)
     {
         if ((numChannels <= 0 && bufferSize == 0) || reservoir.isEmpty())
             return {};
 
+        ledger.describeInput (queue.getNumReadable(), bufferSize, context);
+        if (std::exchange (inputReadFailed, false))
+            context.inputFlags |= AudioIODeviceCallbackContext::inputReadError;
         const auto time = ledger.takeFrames (queue.getNumReadable(), bufferSize);
         auto offset = jmax (0, bufferSize - queue.getNumReadable());
 
@@ -1248,6 +1283,7 @@ public:
     }
 
     ComSmartPtr<IAudioCaptureClient> captureClient;
+    bool inputReadFailed = false;
     MemoryBlock reservoir;
     SingleThreadedAbstractFifo queue;
     CapturePacketLedger ledger;
@@ -1273,6 +1309,7 @@ public:
     bool open (double newSampleRate, const BigInteger& newChannels, int bufferSizeSamples)
     {
         correspondence.reset();
+        outputDiscontinuity = false;
 
         if (! (openClient (newSampleRate, newChannels, bufferSizeSamples)
                 && (numChannels == 0 || check (client->GetService (__uuidof (IAudioRenderClient),
@@ -1460,7 +1497,10 @@ public:
         }
 
         if (bufferSize > 0)
+        {
             correspondence.lose();
+            outputDiscontinuity = true;
+        }
     }
 
     bool releaseBuffer (int frames, DWORD flags)
@@ -1468,6 +1508,7 @@ public:
         if (! check (renderClient->ReleaseBuffer ((UINT32) frames, flags)))
         {
             correspondence.lose();
+            outputDiscontinuity = true;
             return false;
         }
 
@@ -1488,6 +1529,7 @@ public:
     ComSmartPtr<IAudioClock> audioClock;
     UINT64 clockFrequency = 0;
     RenderStreamCorrespondence correspondence;
+    bool outputDiscontinuity = false;
     std::unique_ptr<AudioData::Converter> converter;
 
 private:
@@ -1852,10 +1894,12 @@ public:
                 continue;
 
             std::optional<AudioIODeviceTimestamp> inputTime;
+            AudioIODeviceCallbackContext context;
+            bool rendered = false;
 
             if (inputDeviceActive)
             {
-                if (outputDevice == nullptr)
+                if (! outputDeviceActive)
                 {
                     if (WaitForSingleObject (inputDevice->clientEvent, 1000) == WAIT_TIMEOUT)
                         break;
@@ -1871,7 +1915,12 @@ public:
                         inputDevice->handleDeviceBuffer();
                 }
 
-                inputTime = inputDevice->copyBuffersFromReservoir (ins.getArrayOfWritePointers(), numInputBuffers, bufferSize);
+                inputTime = inputDevice->copyBuffersFromReservoir (ins.getArrayOfWritePointers(), numInputBuffers, bufferSize, context);
+            }
+            else
+            {
+                ins.clear();
+                context.inputRange = Range<int>();
             }
 
             {
@@ -1882,6 +1931,10 @@ public:
                     const auto outputTime = outputDeviceActive ? outputDevice->getTimestampOfNextBuffer()
                                                                : std::nullopt;
                     const auto pointerTo = [] (const std::optional<AudioIODeviceTimestamp>& time) { return time.has_value() ? &*time : nullptr; };
+                    context.inputStream = pointerTo (inputTime);
+                    context.outputStream = pointerTo (outputTime);
+                    if (outputDevice != nullptr && std::exchange (outputDevice->outputDiscontinuity, false))
+                        context.outputDiscontinuity = Range<int> (-bufferSize, 0);
 
                     // hostTimeNs stays empty, as in stock JUCE; the device's own observations travel in the roles
                     callback->audioDeviceIOCallbackWithContext (ins.getArrayOfReadPointers(),
@@ -1889,7 +1942,8 @@ public:
                                                                 outs.getArrayOfWritePointers(),
                                                                 numOutputBuffers,
                                                                 bufferSize,
-                                                                { nullptr, pointerTo (inputTime), pointerTo (outputTime), nullptr });
+                                                                context);
+                    rendered = true;
                 }
                 else
                 {
@@ -1902,6 +1956,11 @@ public:
                 // Note that this function is handed the input device so it can check for the event and make sure
                 // the input reservoir is filled up correctly even when bufferSize > device actualBufferSize
                 outputDevice->copyBuffers (outs.getArrayOfReadPointers(), numOutputBuffers, bufferSize, inputDevice.get(), *this);
+            }
+            else if (rendered && outputDevice != nullptr)
+            {
+                outputDevice->correspondence.lose();
+                outputDevice->outputDiscontinuity = true;
             }
         }
     }

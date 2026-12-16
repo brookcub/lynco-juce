@@ -348,6 +348,8 @@ public:
             output.releaseBuffer (240, flags);
             expectEquals (native->calls, 1);
             expect (! output.correspondence.callbackStart());
+            expect (std::exchange (output.outputDiscontinuity, false));
+            expect (! std::exchange (output.outputDiscontinuity, false));
             native->result = S_OK;
             output.releaseBuffer (240, flags);
             expect (! output.correspondence.callbackStart());
@@ -413,5 +415,85 @@ private:
 };
 
 static WasapiDeviceTimestampTests wasapiDeviceTimestampTests;
+
+class WasapiInputCoverageTests final : public UnitTest
+{
+public:
+    WasapiInputCoverageTests() : UnitTest ("WASAPI input coverage", UnitTestCategories::audio) {}
+
+    void runTest() override
+    {
+        beginTest ("Discontinuity in a later packet makes the single coverage range unknown");
+        {
+            CapturePacketLedger ledger;
+            ledger.reset (512);
+            ledger.addPacket (120, 0, 0);
+            ledger.addPacket (120, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, 25000);
+            AudioIODeviceCallbackContext context;
+            ledger.describeInput (240, 240, context);
+            expect (! context.inputRange.has_value());
+            expect ((context.inputFlags & AudioIODeviceCallbackContext::inputDiscontinuity) != 0);
+            context = {};
+            ledger.describeInput (120, 60, context);
+            expect (context.inputRange == std::optional (Range<int> (0, 60)));
+            expect ((context.inputFlags & AudioIODeviceCallbackContext::inputDiscontinuity) != 0);
+            context = {};
+            ledger.describeInput (60, 60, context);
+            expect (context.inputRange == std::optional (Range<int> (0, 60)));
+            expect (context.inputFlags == 0); // The packet boundary was consumed in the previous block.
+        }
+
+        for (const auto queued : { 0, 160, 240 })
+        {
+            beginTest ("Real silent input with " + String (queued) + " queued frames");
+            Delegate delegate;
+            WASAPIInputDevice input ({}, WASAPIDeviceMode::shared, delegate);
+            input.numChannels = input.actualNumChannels = 1;
+            input.bytesPerSample = input.bytesPerFrame = sizeof (float);
+            input.channelMaps.add (0);
+            input.updateFormat (true);
+            input.queue = SingleThreadedAbstractFifo (512);
+            input.reservoir.setSize (512 * sizeof (float), true);
+            input.ledger.reset (512);
+            input.queue.write (queued);
+            input.ledger.addPacket (queued, AUDCLNT_BUFFERFLAGS_SILENT, 0);
+            AudioBuffer<float> audio (1, 240);
+            std::fill_n (audio.getWritePointer (0), 240, 1.0f);
+            AudioIODeviceCallbackContext context;
+            if (queued == 0)
+            {
+                input.captureClient = { new FailedCapture, IncrementRef::no };
+                input.handleDeviceBuffer();
+            }
+            const auto time = input.copyBuffersFromReservoir (audio.getArrayOfWritePointers(), 1, 240, context);
+            expect (context.inputRange == std::optional (Range<int> (240 - queued, 240)));
+            expect (time.has_value() == (queued > 0));
+            expectEquals (audio.getMagnitude (0, 240), 0.0f);
+            expectEquals (input.getNumSamplesInReservoir(), 0);
+            expectEquals ((int) context.inputFlags, queued == 0 ? (int) AudioIODeviceCallbackContext::inputReadError : 0);
+            AudioIODeviceCallbackContext next;
+            input.copyBuffersFromReservoir (audio.getArrayOfWritePointers(), 1, 240, next);
+            expectEquals ((int) next.inputFlags, 0);
+        }
+    }
+private:
+    struct FailedCapture final : ComBaseClassHelper<IAudioCaptureClient>
+    {
+        JUCE_COMRESULT GetBuffer (BYTE**, UINT32*, DWORD*, UINT64*, UINT64*) override { return E_FAIL; }
+        JUCE_COMRESULT ReleaseBuffer (UINT32) override { return S_OK; }
+        JUCE_COMRESULT GetNextPacketSize (UINT32* size) override { *size = 0; return S_OK; }
+    };
+
+    struct Delegate final : WASAPIDeviceBaseDelegate
+    {
+        void deviceOpened (IMMDevice*) override {}
+        void deviceSampleRateChanged (IMMDevice*) override {}
+        void deviceSessionBecameInactive (IMMDevice*) override {}
+        void deviceSessionExpired (IMMDevice*) override {}
+        void deviceSessionBecameActive (IMMDevice*) override {}
+    };
+};
+
+static WasapiInputCoverageTests wasapiInputCoverageTests;
 
 } // namespace juce::WasapiClasses

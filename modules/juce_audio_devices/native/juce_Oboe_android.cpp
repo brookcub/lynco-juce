@@ -496,7 +496,8 @@ private:
     void process (const float* const* inputChannelData, int numInputChannels,
                   float* const* outputChannelData, int numOutputChannels, int32_t numFrames,
                   const std::optional<AudioIODeviceTimestamp>& outputTimestamp,
-                  const std::optional<AudioIODeviceTimestamp>& inputTimestamp)
+                  const std::optional<AudioIODeviceTimestamp>& inputTimestamp,
+                  Range<int> inputRange, uint32_t inputFlags, std::optional<Range<int>> outputDiscontinuity)
     {
         if (auto* cb = callback.get())
         {
@@ -507,7 +508,8 @@ private:
                                                   outputChannelData,
                                                   numOutputChannels,
                                                   numFrames,
-                                                  { nullptr, pointerTo (inputTimestamp), pointerTo (outputTimestamp), nullptr });
+                                                  { nullptr, pointerTo (inputTimestamp), pointerTo (outputTimestamp), nullptr,
+                                                    inputRange, inputFlags, outputDiscontinuity });
         }
         else
         {
@@ -1038,11 +1040,14 @@ private:
                 jassert (stream->getDirection() == oboe::Direction::Output && stream == outputStream->getNativeStream().get());
 
                 std::optional<AudioIODeviceTimestamp> inputTime, outputTime;
+                Range<int> inputRange;
+                uint32_t inputFlags = 0;
 
                 // Never resize scratch buffers on the audio thread if a backend exceeds its advertised capacity.
                 if (numFrames > bufferCapacity)
                 {
                     zeromem (audioData, (size_t) numFrames * (size_t) numOutputChannels * sizeof (SampleType));
+                    outputDiscontinuity = true;
                     return oboe::DataCallbackResult::Continue;
                 }
 
@@ -1061,10 +1066,14 @@ private:
                     auto result = nativeInputStream->read (inputStreamNativeBuffer.data(), numFrames, 0);
 
                     if (! result)
+                    {
+                        inputFlags |= AudioIODeviceCallbackContext::inputReadError;
                         inputErrorDispatcher->report (result.error());
+                    }
 
                     const auto framesRead = prepareInputBuffer (inputStreamNativeBuffer.data(), inputStreamSampleBuffer,
                                                                  numFrames, result);
+                    inputRange = { 0, framesRead };
 
                     // The frames just read end at getFramesRead(), which is after the read.
                     const auto inputTimestamp = readTimestamp (*nativeInputStream);
@@ -1099,7 +1108,10 @@ private:
                 // NB: the number of samples read from the input can potentially differ from numFrames.
                 owner.process (inputStreamSampleBuffer.getArrayOfReadPointers(), numInputChannels,
                                outputStreamSampleBuffer.getArrayOfWritePointers(), numOutputChannels,
-                               numFrames, outputTime, inputTime);
+                               numFrames, outputTime, inputTime, inputRange, inputFlags,
+                               std::exchange (outputDiscontinuity, false)
+                                   ? std::optional (Range<int> (-previousCallbackFrames, 0)) : std::nullopt);
+                previousCallbackFrames = numFrames;
 
                 // Write output to Oboe
                 if (! referringDirectlyToOboeData)
@@ -1111,6 +1123,7 @@ private:
             else
             {
                 zeromem (audioData, (size_t) numFrames * (size_t) numOutputChannels * sizeof (SampleType));
+                outputDiscontinuity = true;
             }
 
             return oboe::DataCallbackResult::Continue;
@@ -1186,6 +1199,8 @@ private:
        #if JUCE_UNIT_TESTS
         friend class OboeLifecycleTests;
        #endif
+        bool outputDiscontinuity = false;
+        int previousCallbackFrames = 0;
         const int bufferCapacity;
         std::unique_ptr<InputErrorDispatcher> inputErrorDispatcher;
         std::vector<SampleType> inputStreamNativeBuffer;

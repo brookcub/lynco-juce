@@ -235,7 +235,10 @@ CoreAudioChunkTimes getCoreAudioChunkTimes (const Stamp* inputStamp,
 */
 inline AudioIODeviceCallbackContext getCombinedCallbackContext (const AudioIODeviceCallbackContext& inputDeviceContext) noexcept
 {
-    return { inputDeviceContext.hostTimeNs, inputDeviceContext.inputStream, nullptr, nullptr };
+    auto result = inputDeviceContext;
+    result.outputStream = result.processingCycle = nullptr;
+    result.outputDiscontinuity.reset();
+    return result;
 }
 
 //==============================================================================

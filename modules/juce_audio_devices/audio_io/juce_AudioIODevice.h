@@ -144,6 +144,31 @@ struct AudioIODeviceCallbackContext
         about capture or presentation.
     */
     const AudioIODeviceTimestamp* processingCycle = nullptr;
+
+    /** Frames containing captured input, in callback coordinates [start, end).
+        An absent range means unknown coverage; an empty range means no captured
+        input. Device-declared silence is captured input; padding is not.
+        Coverage is independent of timestamp availability and applies to all input channels.
+    */
+    std::optional<Range<int>> inputRange = std::nullopt;
+
+    enum InputFlags : uint32_t
+    {
+        inputReadError     = 1u << 0,
+        inputDiscontinuity = 1u << 1
+    };
+
+    /** A read failure in this block, or input correspondence lost before or within it.
+        Splitting retains read failures but reports the discontinuity only in its first child.
+        Reporting is backend-dependent; clear flags do not establish uninterrupted capture.
+    */
+    uint32_t inputFlags = 0;
+    /** A known output discontinuity, with the possibly affected rendered frames relative to
+        this callback. Usually the preceding native block [-N, 0); it may be empty if no block
+        preceded the loss. The whole extent survives splitting, reported in the first child only.
+        Missing means no reported loss, not confirmed delivery. Timestamp availability is separate.
+    */
+    std::optional<Range<int>> outputDiscontinuity = std::nullopt;
 };
 
 //==============================================================================

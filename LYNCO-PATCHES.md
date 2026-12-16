@@ -132,7 +132,7 @@ P007.1 (lynco-8.0.12.6 to .9): Added native observations by role. Replaced by P0
   - **Offset:** `sampleOffset` is the timestamped sample's position minus that of the buffer's first sample, in frames: negative before the buffer, positive after its start (for example a real sample after leading padding). Padding is never timestamped.
   - **One adjustment:** when sample-rate conversion puts the native position x between two application samples, the position becomes the nearest sample, n = floor (x + 1/2) (a half-sample residual rounds up), and the time moves by (n - x) samples at the application rate, at most half a period, applied once.
   - **Run:** `audioDeviceAboutToStart` and `audioDeviceStopped` delimit the run a role's sample positions belong to; no observation crosses a stop.
-  - **Source table:** the context's comment has a table of each backend's native source per role, with observation or prediction. Each backend's patch adds its own row (P009.1, P013.1, P014.1, P020 to P023); until then a backend is under "all others", every role absent.
+  - **Source table:** the context's comment has a table of each backend's native source per role, with observation or prediction. Each backend's patch adds its own row (P009.1, P013.2, P014.1, P020 to P023); until then a backend is under "all others", every role absent.
   - **Helpers:** `CallbackTimeHelpers::alignToApplicationSample` implements the one adjustment in exact integer arithmetic (the position is split into whole multiples of the denominator and a remainder, so no intermediate reaches 2^63, and no 128-bit type is needed), and `forChunkAt` gives an observation as seen from a chunk of its buffer (time and flags unchanged, offset minus the chunk's start; an unrepresentable offset is absent). Each backend's patch adds its own helpers and tests to the same two files, one section per patch.
 - **Why:** P007's single time per direction was defined at the callback's first sample, so every backend had to project a native (position, time) pair to that sample with a nominal rate, and a duplex callback's input, output and cycle times were mixed in two fields. A consumer that relates the device clock to its buffers needs the native observation itself and the sample it belongs to.
 - **Default behaviour:** every platform. Code that reads `hostTimeNs`, or initialises the context with it alone, is unaffected; code that used `inputHostTimeNs` moves to `inputStream`. Every role is absent until a backend's patch fills it.
@@ -234,7 +234,7 @@ P013.1 (lynco-8.0.12.6 to .9): Forwarded native observations but allowed the lat
 
 **Contract:**
 - Roles: `inputStream` and `outputStream`; `processingCycle` and `hostTimeNs` absent (stock Oboe `hostTimeNs` is empty).
-- Native source: `AudioStream::getTimestamp (CLOCK_MONOTONIC)`, read once per callback per stream, only on Android 11+ (API 30, the existing guard); otherwise absent. Reference point: the stream's frame position passing the device (observation, not prediction). The same reading also gives the latency (`getLatencyFor()`, JUCE's own arithmetic), so the callback makes no more calls into Oboe than upstream.
+- Native source: `AudioStream::getTimestamp (CLOCK_MONOTONIC)`, read once per callback per stream, only on Android 11+ (API 30, the existing guard); otherwise absent. Reference point: the stream's frame position passing the device (observation, not prediction). The same reading also gives the latency; unavailable or unrepresentable latency is -1. There are no fallback queries.
 - Clock: CLOCK_MONOTONIC ns, the `Time::getHighResolutionTicks()` timeline; no conversion, so no rounding. Streams at the application's rate; a converted stream's timestamp is aligned to application frames inside bundled Oboe (P018).
 - Input offset = native position minus the first frame of the buffer (`getFramesRead()` after the read minus frames just read). A short read has the frames at the buffer start; no successfully read frame means no input observation. The offset can be positive: the frame Android timestamps can be one the device has captured but the application has not read yet.
 - Output offset = native position minus `getFramesWritten()` at callback start.
@@ -468,7 +468,7 @@ P014 (lynco-8.0.12.2 to .5): Projected the CoreAudio output host time across spl
   revision's production changes captured 23,461 callbacks across 44.1/48/96 kHz
   on Pixel speaker/microphone, with no adjacent repeated/backward available
   context timestamps and no recorder loss/errors. A lab app on a tree with this
-  revision, 44.1 kHz: see P013.1.
+  revision, 44.1 kHz: see P013.2.
 - **Limits:** counter restart coverage uses deterministic streams. Physical
   restart/flush behavior, blocking output writes, acoustic ADC/DAC timing, other
   devices and an application consuming these times are not qualified by these tests.
@@ -618,3 +618,38 @@ New in .6. Revised before publication: the first draft checked once per activati
 - **Change:** when the GL context's component is the peer's own component, the context marks the peer view `setWillNotDraw (true)` on attaching and clears it on detaching, so Android skips the view's `onDraw`. Child views, including the GL surface, still draw. A context on a child component, which leaves part of the peer uncovered, changes nothing.
 - **Default behaviour:** unchanged on screen, apart from the moment before the GL surface's first frame, when the window background shows instead of the software paint.
 - **Verification:** Android arm64 syntax compile of `juce_opengl.cpp` and `juce_gui_basics.cpp` (NDK 28.1.13356709, API 29, `-std=c++20 -Wall -Wshadow-all -Wunused-function`): no new diagnostics. Device: Android 15 x86_64 emulator, an app whose top-level component carries a GL context, with a log line in the paint callback. Without the patch it painted the full window in software at launch (1124 ms, Debug) and on the first touch (190 ms). With it, no software paint at launch, on the first touch, or through rotation and HOME/relaunch, and the screens were unchanged. Pixel 7 (Debug arm64, `dumpsys gfxinfo`, three cold launches each, one tap on an empty part of the panel after 7 s): slowest launch frame 500 ms without the patch, 150 ms with it; first-touch frame 250/300/250 ms without, 24/16/81 ms with. The owner, three cold launches on the Pixel: no lag felt on the first touch. With P025 and a Chronos build that lays out again in `parentSizeChanged`, rotation and leaving and returning: "all fine" (no separate remark on a launch flash).
+
+### P028: Callback input coverage is independent of timestamps
+
+Known output loss is delivered as an optional `outputDiscontinuity` frame range on the next callback, once across splits. The extent includes the preceding native block, so splitting cannot hide earlier affected children. WASAPI failed writes or discarded output, ALSA short writes/recovery, and skipped Oboe/iOS callbacks report it. Combined CoreAudio FIFO losses conservatively cover up to the FIFO capacity plus the latest application block, including queued output affected by recovery. This invalidates the reported extent; it is not playback confirmation. A clear flag does not prove delivery or uninterrupted capture on every backend.
+
+iOS prepares storage for both the requested quantum and the reported maximum before starting. An invalid maximum query fails setup explicitly; callbacks never resize storage. WASAPI clears inactive input rather than repeating its last block; when output is inactive, the capture event and reservoir pace callbacks. Duplex capture timeouts recheck lifecycle state rather than ending the worker; dispatch checks the current started flag under the existing stop lock. ALSA preserves recovery-before-read evidence through successful reads and resumes timestamps once the PCM runs again; its relative offset does not require a permanent recovery latch. iOS initialization/start failures close the device and notify its client; a new run is announced only after native startup succeeds. Silence before a client attaches is intentional startup, not output loss.
+
+**Contract:** `AudioIODeviceCallbackContext::inputRange` is a default-absent,
+half-open range in callback frames, valid across all input channels. Absent means
+unknown; empty means no captured frames; real digital silence remains real input.
+`inputFlags` preserves known read failure and discontinuity even without a timestamp.
+Splitting intersects and rebases coverage; it reports a parent discontinuity once.
+Combined CoreAudio callbacks retain the input facts while replacing output timing.
+The appended fields preserve old aggregate initialisers, but change the context ABI:
+all producers and consumers must be rebuilt together.
+
+**Producers:** Oboe reports the actual nonblocking read prefix, WASAPI the reservoir
+suffix and packet gaps (unknown for an interior discontinuity), ALSA its actual read
+count in either layout, and CoreAudio/ASIO/JACK their delivered range. Failed iOS
+renders are empty, cleared input; oversized iOS callbacks are rejected using prepared
+storage. Untouched backends remain unknown. No coverage is inferred from sample values.
+
+**Verification:** The actual manager split regression failed before propagation;
+the production Oboe callback failed with counting mock streams before P013.2/P028.
+The existing Windows Audio runner and Android lifecycle runner own the regressions;
+there is no second test runner. The mock device advertises every requested split size and the harness verifies the actual quantum. Coverage includes all 240 split sizes, nested splits,
+unknown/empty/partial/real-zero input, float/int16, mono/stereo, absent timestamps,
+read errors and failure after a successful timestamp. WASAPI tests use its real
+reservoir copy and a failing COM capture client. See the candidate PR for exact-head
+results and native-platform qualification limits.
+
+**Limits:** These are transfer facts, not proof of acoustic timing. This patch does
+not confirm physical playback or turn uncertain timestamps into transfer failures.
+Existing correspondence-loss latches remain intact. A returned/rendered buffer is not a confirmation of physical playback.
+P027 remains reserved for the shelved lifecycle proposal; its number is not reused.

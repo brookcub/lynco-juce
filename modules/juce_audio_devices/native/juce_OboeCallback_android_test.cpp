@@ -5,7 +5,7 @@ namespace juce
 class OboeCallbackTests final : public UnitTest
 {
 public:
-    OboeCallbackTests() : UnitTest ("Oboe callback timing", "Android audio hardware") {}
+    OboeCallbackTests() : UnitTest ("Oboe callback input and timing", "Android audio hardware") {}
 
     void runTest() override
     {
@@ -18,6 +18,7 @@ public:
         };
         checkCallback<float>();
         checkCallback<int16>();
+        checkOutputLoss();
         OboeAudioIODevice::OboeStream::testOpen = nullptr;
     }
 
@@ -84,6 +85,9 @@ private:
                                                const AudioIODeviceCallbackContext& context) override
         {
             ++calls;
+            inputRange = context.inputRange;
+            inputFlags = context.inputFlags;
+            outputDiscontinuity = context.outputDiscontinuity;
             inputTime = context.inputStream != nullptr ? std::optional (*context.inputStream) : std::nullopt;
             outputTime = context.outputStream != nullptr ? std::optional (*context.outputStream) : std::nullopt;
             for (int channel = 0; channel < channels; ++channel)
@@ -94,8 +98,41 @@ private:
         }
         int calls = 0;
         bool silent = true;
+        std::optional<Range<int>> outputDiscontinuity;
+        std::optional<Range<int>> inputRange;
+        uint32_t inputFlags = 0;
         std::optional<AudioIODeviceTimestamp> inputTime, outputTime;
     };
+
+    void checkOutputLoss()
+    {
+        OboeAudioIODevice owner ("Callback faults", -1, { 48000 }, 0, -1, { 48000 }, 2);
+        OboeAudioIODevice::OboeSessionImpl<float> session (owner, -1, -1, 0, 2, 48000, 240, true);
+        Client client;
+        owner.setCallback (&client);
+        const auto output = std::static_pointer_cast<Stream> (session.outputStream->getNativeStream());
+        expect (session.start() == oboe::Result::OK);
+        std::vector<float> audio ((size_t) (session.bufferCapacity + 1) * 2, 1.0f);
+
+        beginTest ("Silence substituted for oversized or skipped callbacks is reported once");
+        session.onAudioReady (output.get(), audio.data(), session.bufferCapacity + 1);
+        expectEquals (client.calls, 0);
+        expect (std::all_of (audio.begin(), audio.end(), [] (float x) { return x == 0.0f; }));
+        session.onAudioReady (output.get(), audio.data(), 240);
+        expect (client.outputDiscontinuity == std::optional (Range<int> (0, 0)));
+        session.onAudioReady (output.get(), audio.data(), 240);
+        expect (! client.outputDiscontinuity);
+        owner.audioCallbackMutex.enter();
+        session.onAudioReady (output.get(), audio.data(), 240);
+        owner.audioCallbackMutex.exit();
+        session.onAudioReady (output.get(), audio.data(), 240);
+        expect (client.outputDiscontinuity == std::optional (Range<int> (-240, 0)));
+        session.onAudioReady (output.get(), audio.data(), 240);
+        expect (! client.outputDiscontinuity);
+
+        session.stop();
+        owner.setCallback (nullptr);
+    }
 
     template <typename Session>
     void checkLatencyArithmetic (Session& session, Stream& output)
@@ -125,7 +162,7 @@ private:
             for (const auto channels : { 0, 1, 2 })
                 for (const auto timestampResult : { oboe::Result::OK, oboe::Result::ErrorInvalidState,
                                                     oboe::Result::ErrorUnimplemented })
-                    for (const auto received : { 240 })
+                    for (const auto received : { 240, 160, 0, -1 })
                     {
                         beginTest (String (modern ? "API 30+" : "API 29") + " channels=" + String (channels)
                                    + " read=" + String (received) + " timestamp=" + getOboeString (timestampResult)
@@ -133,7 +170,7 @@ private:
                         OboeAudioIODevice owner ("Callback regression", -1, { 48000 }, channels, -1, { 48000 }, 2);
                         OboeAudioIODevice::OboeSessionImpl<SampleType> session (owner, -1, -1, channels, 2, 48000, 240, modern);
                         Client client;
-                        owner.callback.set (&client);
+                        owner.setCallback (&client);
                         const auto input = session.inputStream != nullptr
                             ? std::static_pointer_cast<Stream> (session.inputStream->getNativeStream()) : nullptr;
                         const auto output = std::static_pointer_cast<Stream> (session.outputStream->getNativeStream());
@@ -143,7 +180,7 @@ private:
                             input->timestampResult = timestampResult;
                             input->readLimit = received;
                         }
-                        session.start();
+                        expect (session.start() == oboe::Result::OK);
                         // Count only queries made inside the actual callback, not setup.
                         for (const auto& stream : { input, output })
                             if (stream != nullptr) stream->timestampCalls = stream->latencyCalls = 0;
@@ -151,6 +188,9 @@ private:
                         expect (session.onAudioReady (output.get(), audio.data(), 240) == oboe::DataCallbackResult::Continue);
                         expectEquals (client.calls, 1);
                         expect (client.silent);
+                        expect (client.inputRange == std::optional (Range<int> (0, channels == 0 ? 0 : jmax (0, received))));
+                        expectEquals ((int) client.inputFlags, channels != 0 && received < 0
+                            ? (int) AudioIODeviceCallbackContext::inputReadError : 0);
                         for (const auto& stream : { input, output })
                             if (stream != nullptr)
                             {
@@ -184,7 +224,7 @@ private:
                         if (modern && channels == 0 && timestampResult == oboe::Result::OK)
                             checkLatencyArithmetic (session, *output);
                         session.stop();
-                        owner.callback.set (nullptr);
+                        owner.setCallback (nullptr);
                     }
     }
 };

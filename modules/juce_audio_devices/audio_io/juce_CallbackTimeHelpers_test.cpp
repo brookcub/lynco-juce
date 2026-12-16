@@ -365,6 +365,18 @@ public:
             expectNoHost (chunk (&input, nullptr, 2, 2, 0).hostTimeNs);
         }
 
+        beginTest ("A combined device preserves real input coverage without a timestamp");
+        {
+            AudioIODeviceCallbackContext inputContext;
+            inputContext.inputRange = Range<int> (80, 240);
+            inputContext.inputFlags = AudioIODeviceCallbackContext::inputReadError;
+            inputContext.outputDiscontinuity = Range<int> (-512, 0);
+            const auto combined = getCombinedCallbackContext (inputContext);
+            expect (combined.inputRange == inputContext.inputRange);
+            expect (combined.inputFlags == inputContext.inputFlags);
+            expect (! combined.outputDiscontinuity);
+        }
+
         beginTest ("A combined device's callback keeps the input device's hostTimeNs and input observation, and nothing else");
         {
             const uint64_t host = 7'000;

@@ -709,18 +709,26 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
         isRunning = true;
 
         if (! createAudioUnit())
-        {
-            lastError = "Couldn't open the device";
-            return lastError;
-        }
+            return failToStartAudioUnit();
 
         const ScopedLock sl (callbackLock);
 
-        AudioOutputUnitStart (audioUnit);
+        if (AudioOutputUnitStart (audioUnit) != noErr)
+            return failToStartAudioUnit();
 
         if (callback != nullptr)
             callback->audioDeviceAboutToStart (&owner);
 
+        return lastError;
+    }
+
+    String failToStartAudioUnit()
+    {
+        auto* failedCallback = std::exchange (callback, nullptr);
+        close();
+        lastError = "Couldn't start the audio unit";
+        if (failedCallback != nullptr)
+            failedCallback->audioDeviceError (lastError);
         return lastError;
     }
 
@@ -734,7 +742,7 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
 
             if (audioUnit != nullptr)
             {
-                AudioOutputUnitStart (audioUnit);
+                AudioOutputUnitStop (audioUnit);
                 AudioComponentInstanceDispose (audioUnit);
                 audioUnit = nullptr;
             }
@@ -1088,6 +1096,15 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
 
         recordXruns (time, numFrames);
 
+        // The AudioUnit's prepared maximum bounds callback storage; never grow it here.
+        if (numFrames > (UInt32) channelData.getFloatBufferSize())
+        {
+            for (UInt32 i = 0; i < data->mNumberBuffers; ++i)
+                zeromem (data->mBuffers[i].mData, data->mBuffers[i].mDataByteSize);
+            outputDiscontinuity = previousCallbackFrames > 0;
+            return kAudioUnitErr_TooManyFramesToProcess;
+        }
+
         const bool useInput = channelData.areInputChannelsAvailable();
 
         if (useInput)
@@ -1099,13 +1116,10 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
 
         if (stl.isLocked() && callback != nullptr)
         {
-            if ((int) numFrames > channelData.getFloatBufferSize())
-                channelData.setFloatBufferSize ((int) numFrames);
-
             float* const* const inputData = channelData.audioData.getArrayOfWritePointers();
             float* const* const outputData = inputData + channelData.inputs->numActiveChannels;
 
-            if (useInput)
+            if (useInput && err == noErr)
             {
                 for (int c = 0; c < channelData.inputs->numActiveChannels; ++c)
                 {
@@ -1135,7 +1149,12 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
                                                         { (time != nullptr && (time->mFlags & kAudioTimeStampHostTimeValid) != 0) ? &nanos : nullptr,
                                                           nullptr,
                                                           nullptr,
-                                                          cycle.has_value() ? &*cycle : nullptr });
+                                                          cycle.has_value() ? &*cycle : nullptr,
+                                                          Range<int> (0, useInput && err == noErr ? (int) numFrames : 0),
+                                                          err != noErr ? uint32_t (AudioIODeviceCallbackContext::inputReadError) : 0u,
+                                                          std::exchange (outputDiscontinuity, false)
+                                                              ? std::optional (Range<int> (-previousCallbackFrames, 0)) : std::nullopt });
+            previousCallbackFrames = (int) numFrames;
 
             for (int c = 0; c < channelData.outputs->numActiveChannels; ++c)
             {
@@ -1150,6 +1169,10 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
         {
             for (uint32 c = 0; c < data->mNumberBuffers; ++c)
                 zeromem (data->mBuffers[c].mData, channelDataSize);
+            // No attached client means intentional silence, not lost application output.
+            outputDiscontinuity = ! stl.isLocked() && previousCallbackFrames > 0;
+            if (stl.isLocked())
+                previousCallbackFrames = 0;
         }
 
         return err;
@@ -1183,6 +1206,22 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
     }
 
     //==============================================================================
+    bool prepareAudioBuffer()
+    {
+        // Query after initialization: this is the maximum callback size, not the requested quantum.
+        UInt32 framesPerSlice = 0, dataSize = sizeof (framesPerSlice);
+        if (AudioUnitGetProperty (audioUnit, kAudioUnitProperty_MaximumFramesPerSlice,
+                                  kAudioUnitScope_Global, 0, &framesPerSlice, &dataSize) != noErr
+            || dataSize != sizeof (framesPerSlice) || framesPerSlice == 0
+            || framesPerSlice > (UInt32) std::numeric_limits<int>::max())
+            return false;
+
+        channelData.setFloatBufferSize (jmax (bufferSize, (int) framesPerSlice));
+        outputDiscontinuity = false;
+        previousCallbackFrames = 0;
+        return true;
+    }
+
     bool createAudioUnit()
     {
         JUCE_IOS_AUDIO_LOG ("Creating the audio unit");
@@ -1271,21 +1310,11 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
             AudioUnitSetProperty (audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &format, sizeof (format));
         }
 
-        AudioUnitInitialize (audioUnit);
-
+        if (AudioUnitInitialize (audioUnit) != noErr || ! prepareAudioBuffer())
         {
-            // Querying the kAudioUnitProperty_MaximumFramesPerSlice property after calling AudioUnitInitialize
-            // seems to be more reliable than calling it before.
-            UInt32 framesPerSlice, dataSize = sizeof (framesPerSlice);
-
-            if (AudioUnitGetProperty (audioUnit, kAudioUnitProperty_MaximumFramesPerSlice,
-                                      kAudioUnitScope_Global, 0, &framesPerSlice, &dataSize) == noErr
-                    && dataSize == sizeof (framesPerSlice)
-                    && static_cast<int> (framesPerSlice) != bufferSize)
-            {
-                JUCE_IOS_AUDIO_LOG ("Internal buffer size: " << String (framesPerSlice));
-                channelData.setFloatBufferSize (static_cast<int> (framesPerSlice));
-            }
+            AudioComponentInstanceDispose (audioUnit);
+            audioUnit = nullptr;
+            return false;
         }
 
        #if JUCE_AUDIOWORKGROUP_TYPES_AVAILABLE
@@ -1368,17 +1397,20 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
         {
             channelData.reconfigure (requestedInputChannels, requestedOutputChannels);
 
-            createAudioUnit();
-
-            if (audioUnit != nullptr)
+            if (! createAudioUnit())
             {
-                isRunning = true;
-
-                if (callback != nullptr)
-                    callback->audioDeviceAboutToStart (&owner);
-
-                AudioOutputUnitStart (audioUnit);
+                failToStartAudioUnit();
+                return;
             }
+
+            if (AudioOutputUnitStart (audioUnit) != noErr)
+            {
+                failToStartAudioUnit();
+                return;
+            }
+
+            if (callback != nullptr)
+                callback->audioDeviceAboutToStart (&owner);
         }
     }
 
@@ -1584,6 +1616,8 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
     BigInteger requestedInputChannels, requestedOutputChannels;
 
     bool isRunning = false;
+    bool outputDiscontinuity = false;
+    int previousCallbackFrames = 0;
 
     AudioIODeviceCallback* callback = nullptr;
 

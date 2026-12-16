@@ -149,8 +149,8 @@ P009.1 (lynco-8.0.12.6 to .9): Forwarded native observations with render-loss tr
      - the clock position treated as frames instead of converted with the frequency: 5 checks fail in the 3 output cases with a clock position.
   3. Hardware: Focusrite Scarlett on this PC with output 1 cabled to input 1, 48 kHz, a -30 dBFS click about every 0.3 s, 40 s per run, against the lab app built on this tree (`_review/arrival-timestamps`, `tslab` with `-DLAB_P009=ON`). Six clean runs of WASAPI shared 480 and 192 and low-latency 480, with 1 to 9 xruns each, one of them with 0 to 4 ms holds in 9 % of callbacks:
      - `hostTimeNs` was present in 100.00 % of callbacks in every run, and `inputHostTimeNs` in 99.3 to 99.95 % (100.00 % after the first 5 s in four of the six), null only at start-up and for 1 to 4 callbacks after each xrun while the callbacks before the discontinuity drained;
-     - input jitter (std) 218 to 349 µs, output jitter 255 to 449 µs, native loop L 184.3 to 185.2 ms with robust σ 0.39 to 0.58 ms and no click more than 2 ms off, against 251 to 300 µs, 0.38 to 0.54 ms and 180 to 191 ms for the lab's WASAPI rows (same session, lab fork: 258 and 341 µs input jitter, L 184.5 and 184.3 ms, σ 0.43 and 0.30 ms);
-     - in the run with the holds, callback entry minus input time and output time minus callback entry were the same for held and unheld callbacks (51.56 against 51.46 ms, and 60.60 against 60.60 ms), and input jitter was 247 µs against 218 and 335 µs undelayed;
+     - input jitter (std) 218 to 349 Âµs, output jitter 255 to 449 Âµs, native loop L 184.3 to 185.2 ms with robust Ïƒ 0.39 to 0.58 ms and no click more than 2 ms off, against 251 to 300 Âµs, 0.38 to 0.54 ms and 180 to 191 ms for the lab's WASAPI rows (same session, lab fork: 258 and 341 Âµs input jitter, L 184.5 and 184.3 ms, Ïƒ 0.43 and 0.30 ms);
+     - in the run with the holds, callback entry minus input time and output time minus callback entry were the same for held and unheld callbacks (51.56 against 51.46 ms, and 60.60 against 60.60 ms), and input jitter was 247 Âµs against 218 and 335 Âµs undelayed;
      - two runs (shared 480 and low-latency 480) had 382 and 569 xruns over the run, cause not established (the machine was shared with other builds); there `inputHostTimeNs` was present in 71.6 % and 57.5 % of callbacks, `hostTimeNs` still in 100 %, and the loop was still 184.1 to 184.4 ms. The same low-latency run repeated, with the lab fork and this one alternating, gave 2 and 1 xruns for the lab and 9 and 2 for this patch.
   4. Not checked: WASAPI exclusive input (the Scarlett refuses to open it). Exclusive output alone opened and gave `hostTimeNs` in 100 % of 1501 callbacks at 16.9 ms ahead of callback entry, but its accuracy was not measured.
 
@@ -182,28 +182,25 @@ P009.1 (lynco-8.0.12.6 to .9): Forwarded native observations with render-loss tr
 - **Default behaviour:** all backends. An app whose callback overrides `audioDeviceError` now receives the errors its devices report, on the thread the device reports them from (`AudioDeviceManager` passes them on unchanged). Apps that do not override it see no change.
 - **Test evidence:** Tested 2026-10-23, Windows, `UnitTestRunner` Release, `--category=Audio`. A mock device reports `"Audio stream error: ErrorInternal"` to the callback it was started with; a callback added to the manager must receive exactly that string once. With the patch: 220 tests completed, 0 failures (219 before the new case). With the override removed and the test kept: the new case fails 2 checks (expected 1 received error, got 0; expected the message, got an empty string) and 219 tests completed.
 
-### P013: Oboe callbacks carry device times
+### P013.2: Oboe forwards device timestamps without legacy callback queries
 
-- **Files:** `modules/juce_audio_devices/native/juce_Oboe_android.cpp`, `modules/juce_audio_devices/juce_audio_devices.cpp`, `modules/juce_audio_devices/audio_io/juce_StreamFrameTimes.h` (new)
-- **Changes:** fills `hostTimeNs` and `inputHostTimeNs` (P007) in the Oboe device, in ns on `CLOCK_MONOTONIC`, on Android 11 (API 30) and later. The level is read once per session with `android_get_device_api_level()`; below 30 both stay null and the new code makes no call into Oboe (Oboe advises against `getTimestamp()` from a data callback before R).
-  - **Both times:** the stream's `getTimestamp (CLOCK_MONOTONIC)` says that frame `framePosition` passed the device at `timeNs`. The time of another frame is `timeNs` plus (frame index - `framePosition`) at the stream's sample rate, rounded to the nearest ns. That arithmetic, and the rules for when there is no time, are two small templates in `juce_StreamFrameTimes.h` (built and unit tested on every platform, the stream is a lambda).
-  - **Input:** after the `read()` in the output stream's callback, the first frame of this callback's input is `getFramesRead() - framesJustRead`. A short read is timed from its own first frame. A read of nothing or an error, or a failed `getTimestamp()` (which happens for the first few callbacks of a stream), gives null.
-  - **Output:** the first output frame of the callback is `getFramesWritten()` read in `onAudioReady`. That count does not yet include this callback's frames: AAudio writes the callback's buffer after the data callback returns, and Oboe's OpenSL ES stream adds `mFramesPerCallback` after `fireDataCallback()`. The time is a prediction of when the frames being produced will be presented. Null if `getTimestamp()` fails.
-  - **Context:** `hostTimeNs` is the output time when the callback has output channels and the input time otherwise; `inputHostTimeNs` is the input time. JUCE's session always opens an output stream and runs the callbacks from it, so an input-only configuration still gets callbacks, with `hostTimeNs` equal to `inputHostTimeNs`; an output-only configuration has no input stream and a null `inputHostTimeNs`.
-  - The latency calculation (`getLatencyFor()`) is unchanged. The callback gains, on API 30 and later, one `getTimestamp()` and one frame count per stream; nothing is allocated or locked by this patch.
-- **Why:** the callback context was empty on Android. On a Pixel 7, callback entry on Oboe had a jitter std of 233 to 249 µs and a maximum of 2.4 to 3.0 ms, against 144 to 187 µs and 0.78 to 0.88 ms for the stream's own input timestamps.
-- **Default behaviour:** Android Oboe device only, and only on API 30 and later; an app that ignores the two fields is unaffected apart from the extra calls. Below API 30 nothing changes.
-- **Test evidence:** Tested 2026-10-23.
-  1. Unit tests: `UnitTestRunner` built out of tree as for P008, run as `UnitTestRunner --category=Audio` (Windows 11, MSVC, Release). With this patch: exit code 0, `All tests completed successfully`, 229 `Completed tests` lines (220 before, plus 9 `Stream frame times` cases), no `!!!` lines. Each of these changes to the helper, with the tests kept, gives exit code 1:
-     - the offset subtracted instead of added: 10 checks fail in 5 cases;
-     - the input block's first frame taken as `getFramesRead()` without subtracting the frames just read: 4 checks in 2 cases;
-     - the support flag ignored: 3 checks in 1 case (the stream is asked, and a time is returned);
-     - a failed timestamp ignored: 3 checks in 1 case;
-     - the offset truncated instead of rounded: 1 check in 1 case.
-  2. Compiles: the arrival-timestamps lab app (outside this repository), a variant that records `hostTimeNs` and `inputHostTimeNs`, builds against this tree for `arm64-v8a` and `x86_64` with NDK 28.1.13356709 and CMake 3.31.6; no warnings from `juce_Oboe_android.cpp` or the new header.
-  3. Android 15 emulator (`system-images;android-35;google_apis;x86_64`, `-no-audio`), Oboe duplex 48 kHz, buffer 192, 15 s: both times were present in 1181 of 1182 callbacks (null only in the first, where `getTimestamp()` fails). Input-only: 1352 of 1353, and `hostTimeNs` equal to `inputHostTimeNs` in every one. Output-only: `inputHostTimeNs` null in all 1131 callbacks, `hostTimeNs` present in 1130. A scratch build with a log line per callback (not in this repository) showed the output counter at 0 in the first callback and growing by exactly the previous callback's `numFrames` in each of the 892 later ones, 7 short reads and 2 reads of nothing (null input time) among them, and, whenever the stream's pair was unchanged between two callbacks, the output time advancing by exactly the previous `numFrames` (449 of 449) and the input time by the frames read (277 of 281; the other 4 follow a change of the pair between the two `getTimestamp()` calls of the scratch build). The emulator's timestamps are coarse (they move in steps of about 4 ms), so its jitter says nothing about a phone.
-  4. Android 10 emulator (`system-images;android-29;google_apis;x86_64`), same run: 725 callbacks, both times null in all of them. A build whose P013 `getTimestamp()` helper logs each call showed 0 calls on API 29 and 1 per stream per callback on API 35.
-  5. Pixel 7, Android 16 (`CP1A.260405.005`), 2026-10-23, 40 s acoustic loop (phone speaker to phone microphone), Oboe 48 kHz, run with `tools/run_android_p013.sh` of the arrival-timestamps harness. Both times were present in every callback after the first 5 s (17489 at buffer 192, 17505 at 960); input-only, present in all 17500 with `hostTimeNs` equal to `inputHostTimeNs` in every one. Standard deviation of each time against its frame count: input 135 and 108 µs, output 134 and 128 µs (the lab's own stream timestamps: 144 to 187 and 103 to 115; callback entry: 209 and 259). Loop on the device times: 10.81 ms at 192 and 10.75 ms at 960 (sd 184 and 215 µs, 114 clicks each, none more than 2 ms off), against the lab's 11.03 and 10.98. The frame-count loop, which uses no times, moved too (21.67 against 21.92 ms at 192, 37.62 against 38.89 at 960), and at 192 the device-time loop minus the frame-count loop is -10.88 ms against the lab's -10.89, so the 0.2 ms shift is in the acoustic path between sessions, not in the times.
+Native-frame offset subtraction is checked before arithmetic, including input-buffer origin construction; valid negative offsets remain valid.
+
+**Files:** `modules/juce_audio_devices/native/juce_Oboe_android.cpp`, `juce_OboeCallback_android_test.cpp`.
+
+The callback forwards input/output stream observations on API 30+, reusing one
+query per direction for the role and the latency getter. Failed observations are
+absent and the corresponding getter is -1, not a measured zero or a stale result.
+Below API 30 it makes zero timestamp or latency-calculation queries; both roles
+are absent and the getters remain -1. Playback and input transfer are unchanged.
+The private test stream factory exists only in unit-test builds.
+
+The callback regression drives the actual production callback with mock streams,
+including unavailable timestamps and failure after success. It runs on Android;
+API 29 is simulated safely without provoking an old device's disconnect bug.
+P013.2 builds before P016's later lifecycle and buffer-preparation changes.
+
+P013.1 (lynco-8.0.12.6 to .9): Forwarded native observations but allowed the latency fallback to bypass the pre-R guard. Replaced by P013.2 in the candidate series: one safe observation per direction, no legacy callback query, and overflow-safe latency arithmetic.
 
 ### P014: CoreAudio callbacks carry device times for every chunk and for their input
 

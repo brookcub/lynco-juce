@@ -441,16 +441,20 @@ private:
     }
 
     void process (const float* const* inputChannelData, int numInputChannels,
-                  float* const* outputChannelData, int numOutputChannels, int32_t numFrames)
+                  float* const* outputChannelData, int numOutputChannels, int32_t numFrames,
+                  const std::optional<AudioIODeviceTimestamp>& outputTimestamp,
+                  const std::optional<AudioIODeviceTimestamp>& inputTimestamp)
     {
         if (auto* cb = callback.exchange (nullptr))
         {
+            const auto pointerTo = [] (const std::optional<AudioIODeviceTimestamp>& t) { return t.has_value() ? &*t : nullptr; };
+
             cb->audioDeviceIOCallbackWithContext (inputChannelData,
                                                   numInputChannels,
                                                   outputChannelData,
                                                   numOutputChannels,
                                                   numFrames,
-                                                  {});
+                                                  { nullptr, pointerTo (inputTimestamp), pointerTo (outputTimestamp), nullptr });
             callback.set (cb);
         }
         else
@@ -646,7 +650,15 @@ private:
                  + "\nSampleRate = " + String (newSampleRate)
                  + "\nPerformanceMode = " + getOboeString (oboe::PerformanceMode::LowLatency));
 
-            openResult = builder.openStream (stream);
+           #if JUCE_UNIT_TESTS
+            if (testOpen != nullptr)
+            {
+                stream = testOpen (builder);
+                openResult = oboe::Result::OK;
+            }
+            else
+           #endif
+                openResult = builder.openStream (stream);
             JUCE_OBOE_LOG ("Building Oboe stream with result: " + getOboeString (openResult)
                  + "\nStream state = " + (stream != nullptr ? getOboeString (stream->getState()) : String ("?")));
 
@@ -683,6 +695,10 @@ private:
         }
 
         std::shared_ptr<oboe::AudioStream> stream;
+       #if JUCE_UNIT_TESTS
+        friend class OboeCallbackTests;
+        static inline std::function<std::shared_ptr<oboe::AudioStream> (const oboe::AudioStreamBuilder&)> testOpen;
+       #endif
        #if JUCE_USE_ANDROID_OBOE_STABILIZED_CALLBACK
         std::unique_ptr<oboe::StabilizedCallback> stabilizedCallback;
        #endif
@@ -692,6 +708,9 @@ private:
     //==============================================================================
     class OboeSessionBase : protected oboe::AudioStreamCallback
     {
+       #if JUCE_UNIT_TESTS
+        friend class OboeCallbackTests;
+       #endif
     public:
         static OboeSessionBase* create (OboeAudioIODevice& owner,
                                         int inputDeviceId, int outputDeviceId,
@@ -829,11 +848,15 @@ private:
     template <typename SampleType>
     class OboeSessionImpl final : public OboeSessionBase
     {
+       #if JUCE_UNIT_TESTS
+        friend class OboeCallbackTests;
+       #endif
     public:
         OboeSessionImpl (OboeAudioIODevice& ownerToUse,
                          int inputDeviceIdIn, int outputDeviceIdIn,
                          int numInputChannelsToUse, int numOutputChannelsToUse,
-                         int sampleRateToUse, int bufferSizeToUse)
+                         int sampleRateToUse, int bufferSizeToUse,
+                         bool deviceTimesSupported = android_get_device_api_level() >= 30)
             : OboeSessionBase (ownerToUse,
                                inputDeviceIdIn, outputDeviceIdIn,
                                numInputChannelsToUse, numOutputChannelsToUse,
@@ -842,7 +865,8 @@ private:
                                OboeAudioIODeviceBufferHelpers<SampleType>::bitDepth()),
               inputStreamNativeBuffer (static_cast<size_t> (numInputChannelsToUse * getBufferCapacityInFrames (true))),
               inputStreamSampleBuffer (numInputChannels, getBufferCapacityInFrames (true)),
-              outputStreamSampleBuffer (numOutputChannels, getBufferCapacityInFrames (false))
+              outputStreamSampleBuffer (numOutputChannels, getBufferCapacityInFrames (false)),
+              areDeviceTimesSupported (deviceTimesSupported)
         {
         }
 
@@ -853,8 +877,6 @@ private:
 
             outputStream->start();
 
-            isInputLatencyDetectionSupported  = isLatencyDetectionSupported (inputStream.get());
-            isOutputLatencyDetectionSupported = isLatencyDetectionSupported (outputStream.get());
         }
 
         void stop() override
@@ -868,17 +890,6 @@ private:
         int getInputLatencyInSamples() override     { return inputLatency; }
 
     private:
-        bool isLatencyDetectionSupported (OboeStream* stream)
-        {
-            if (stream == nullptr || ! openedOk())
-                return false;
-
-            if (auto ptr = stream->getNativeStream())
-                return ptr->getTimestamp (CLOCK_MONOTONIC, nullptr, nullptr) != oboe::Result::ErrorUnimplemented;
-
-            return false;
-        }
-
         oboe::DataCallbackResult onAudioReady (oboe::AudioStream* stream, void* audioData, int32_t numFrames) override
         {
             const SpinLock::ScopedTryLockType lock { audioCallbackMutex };
@@ -890,6 +901,8 @@ private:
 
                 // only output stream should be the master stream receiving callbacks
                 jassert (stream->getDirection() == oboe::Direction::Output && stream == outputStream->getNativeStream().get());
+
+                std::optional<AudioIODeviceTimestamp> inputTime, outputTime;
 
                 // Read input from Oboe
                 const auto expandedBufferSize = jmax (inputStreamNativeBuffer.size(),
@@ -924,8 +937,14 @@ private:
                         JUCE_OBOE_LOG ("Failed to read from input stream: " + getOboeString (result.error()));
                     }
 
-                    if (isInputLatencyDetectionSupported)
-                        inputLatency = getLatencyFor (*inputStream);
+                    // The frames just read end at getFramesRead(), which is after the read.
+                    const auto inputTimestamp = readTimestamp (*nativeInputStream);
+                    if (inputTimestamp.ok && result && result.value() > 0)
+                        inputTime = CallbackTimeHelpers::getOboeInputTimestamp (inputTimestamp.asStreamTimestamp(),
+                                                                                nativeInputStream->getFramesRead(),
+                                                                                (int64_t) result.value());
+
+                    inputLatency = getLatencyFor (*inputStream, inputTimestamp);
                 }
 
                 // Setup output buffer
@@ -937,18 +956,27 @@ private:
                 if (! referringDirectlyToOboeData)
                     outputStreamSampleBuffer.clear();
 
+                // This callback's first output frame is the next one to be written: the stream
+                // counts the frames of a callback only after the callback has returned.
+                const auto outputTimestamp = readTimestamp (*stream);
+
+                if (numOutputChannels > 0 && outputTimestamp.ok)
+                {
+                    outputTime = CallbackTimeHelpers::getOboeOutputTimestamp (outputTimestamp.asStreamTimestamp(),
+                                                                              stream->getFramesWritten());
+                }
+
                 // Process
                 // NB: the number of samples read from the input can potentially differ from numFrames.
                 owner.process (inputStreamSampleBuffer.getArrayOfReadPointers(), numInputChannels,
                                outputStreamSampleBuffer.getArrayOfWritePointers(), numOutputChannels,
-                               numFrames);
+                               numFrames, outputTime, inputTime);
 
                 // Write output to Oboe
                 if (! referringDirectlyToOboeData)
                     OboeAudioIODeviceBufferHelpers<SampleType>::convertToOboe (outputStreamSampleBuffer, static_cast<SampleType*> (audioData), numFrames);
 
-                if (isOutputLatencyDetectionSupported)
-                    outputLatency = getLatencyFor (*outputStream);
+                outputLatency = getLatencyFor (*outputStream, outputTimestamp);
             }
 
             return oboe::DataCallbackResult::Continue;
@@ -972,42 +1000,53 @@ private:
                  + "\ngetDeviceId = " + (stream != nullptr ? String (stream->getDeviceId()) : String ("?")));
         }
 
-        int getLatencyFor (OboeStream& stream)
+        // On API 30 and later each stream's timestamp is read once per callback, and gives both
+        // its device time and its latency.
+        struct Timestamp
         {
-            auto nativeStream = stream.getNativeStream();
+            bool ok = false;
+            int64_t framePosition = 0, timeNs = 0;
 
-            if (auto latency = nativeStream->calculateLatencyMillis())
-                return static_cast<int> ((latency.value() * sampleRate) / 1000);
+            std::optional<CallbackTimeHelpers::StreamTimestamp> asStreamTimestamp() const
+            {
+                if (ok)
+                    return CallbackTimeHelpers::StreamTimestamp { framePosition, timeNs };
 
-            // Get the time that a known audio frame was presented.
-            int64_t hardwareFrameIndex = 0;
-            int64_t hardwareFrameHardwareTime = 0;
+                return {};
+            }
+        };
 
-            auto result = nativeStream->getTimestamp (CLOCK_MONOTONIC,
-                                                      &hardwareFrameIndex,
-                                                      &hardwareFrameHardwareTime);
+        Timestamp readTimestamp (oboe::AudioStream& stream) const
+        {
+            Timestamp t;
 
-            if (result != oboe::Result::OK)
-                return 0;
+            if (areDeviceTimesSupported)
+                t.ok = stream.getTimestamp (CLOCK_MONOTONIC, &t.framePosition, &t.timeNs) == oboe::Result::OK;
 
-            // Get counter closest to the app.
+            return t;
+        }
+
+        // No fallback query: legacy Android must not query device timestamps inside the callback.
+        // -1 distinguishes unavailable latency from a measured zero, including failed modern reads.
+        int getLatencyFor (OboeStream& stream, const Timestamp& timestamp)
+        {
+            return timestamp.ok ? getLatencyFor (stream.getNativeStream().get(), timestamp.framePosition, timestamp.timeNs) : -1;
+        }
+
+        int getLatencyFor (oboe::AudioStream* nativeStream, int64_t hardwareFrameIndex, int64_t hardwareFrameHardwareTime)
+        {
             const bool isOutput = nativeStream->getDirection() == oboe::Direction::Output;
-            const int64_t appFrameIndex = isOutput ? nativeStream->getFramesWritten() : nativeStream->getFramesRead();
+            const auto appFrameIndex = isOutput ? nativeStream->getFramesWritten() : nativeStream->getFramesRead();
+            const auto appTime = getCurrentTimeNanos();
+            if (appFrameIndex < 0 || hardwareFrameIndex < 0 || appTime < 0 || hardwareFrameHardwareTime < 0)
+                return -1;
 
-            // Assume that the next frame will be processed at the current time
-            int64_t appFrameAppTime = getCurrentTimeNanos();
-
-            // Calculate the number of frames between app and hardware
-            int64_t frameIndexDelta = appFrameIndex - hardwareFrameIndex;
-
-            // Calculate the time which the next frame will be or was presented
-            int64_t frameTimeDelta = (frameIndexDelta * oboe::kNanosPerSecond) / sampleRate;
-            int64_t appFrameHardwareTime = hardwareFrameHardwareTime + frameTimeDelta;
-
-            // Calculate latency as a difference in time between when the current frame is at the app
-            // and when it is at the hardware.
-            auto latencyNanos = isOutput ? (appFrameHardwareTime - appFrameAppTime) : (appFrameAppTime - appFrameHardwareTime);
-            return static_cast<int> ((latencyNanos  * sampleRate) / oboe::kNanosPerSecond);
+            // Nonnegative counters make the differences safe; scale only after converting to double.
+            const auto frames = appFrameIndex - hardwareFrameIndex;
+            const auto elapsedNs = appTime - hardwareFrameHardwareTime;
+            const auto outputDelay = (double) frames - (double) elapsedNs * sampleRate / oboe::kNanosPerSecond;
+            const auto latency = isOutput ? outputDelay : -outputDelay;
+            return latency >= 0 && latency <= std::numeric_limits<int>::max() ? (int) latency : -1;
         }
 
         int64_t getCurrentTimeNanos()
@@ -1051,16 +1090,20 @@ private:
                            outputStreamSampleBuffer;
         SpinLock audioCallbackMutex;
 
-        bool isInputLatencyDetectionSupported = false;
+        // Oboe advises against calling getTimestamp() from a data callback before Android 11 (R)
+        const bool areDeviceTimesSupported;
+
         int inputLatency = -1;
 
-        bool isOutputLatencyDetectionSupported = false;
         int outputLatency = -1;
     };
 
     //==============================================================================
     friend class OboeAudioIODeviceType;
     friend class OboeRealtimeThread;
+   #if JUCE_UNIT_TESTS
+    friend class OboeCallbackTests;
+   #endif
 
     //==============================================================================
     int actualBufferSize = 0, sampleRate = 0;
@@ -1509,3 +1552,7 @@ RealtimeThreadFactory getAndroidRealtimeThreadFactory()
 }
 
 } // namespace juce
+
+#if JUCE_UNIT_TESTS
+ #include "juce_OboeCallback_android_test.cpp"
+#endif

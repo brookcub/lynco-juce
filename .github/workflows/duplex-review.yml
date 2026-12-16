@@ -1,0 +1,21 @@
+name: duplex-review
+on:
+  push:
+    branches: [ci/duplex-review-20261215]
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native iOS backend for the simulator
+        shell: bash
+        run: |
+          cmake -S .github/ci/timestamps-apple -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          cmake --build build-ios --target ios_compile_probe --config Release -j3 2>&1 | tee ios-build.log
+          grep -qE 'CompileC .*juce_audio_devices\.mm' ios-build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-qualification
+          path: ios-build.log

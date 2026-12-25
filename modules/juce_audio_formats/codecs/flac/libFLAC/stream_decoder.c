@@ -3329,7 +3329,7 @@ FLAC__bool seek_to_absolute_sample_(FLAC__StreamDecoder *decoder, FLAC__uint64 s
 	lower_bound = first_frame_offset;
 	lower_bound_sample = 0;
 	upper_bound = stream_length;
-	upper_bound_sample = total_samples > 0 ? total_samples : target_sample + 1 /*estimate it, must be past the target*/;
+	upper_bound_sample = total_samples > 0 ? total_samples : target_sample /*estimate it*/;
 
 	if(decoder->protected_->state == FLAC__STREAM_DECODER_SEARCH_FOR_FRAME_SYNC &&
 	   decoder->private_->samples_decoded != 0) {

@@ -603,8 +603,10 @@ New in .6. Revised before publication: the first draft checked once per activati
 
 ### P029: FLAC reads report missing or corrupt audio
 
-- **File:** `modules/juce_audio_formats/codecs/juce_FlacAudioFormat.cpp`.
-- **Why:** the reader ignored decoder errors and returned success after zero-filling missing samples before the advertised end. A skipped corrupt frame could also leave later audio in the reservoir at the wrong position.
-- **Change:** a read returns false on a decoder error or an unfilled range before `lengthInSamples`. After a decoder error, the next in-file read seeks again instead of reusing that reservoir. Buffers are still cleared where audio is unavailable.
-- **Preserved behaviour:** valid audio and actual silence, normal zero-padding beyond EOF, backward seeking, and the decodable prefix of unknown-length interrupted files. No public API or application policy is added. Callers must honour the existing read result.
-- **Tests:** `FLAC read integrity` in JUCE's Audio unit-test category covers truncated frames, missing frames, corruption and retry, valid reads, EOF padding, seeking, and interrupted-file recovery.
+- **Files:** `modules/juce_audio_formats/codecs/juce_FlacAudioFormat.cpp`, `modules/juce_audio_formats/codecs/flac/libFLAC/stream_decoder.c`, `modules/juce_audio_formats/format/juce_AudioFormatReader.cpp`.
+- **Why:** a FLAC read always returned true. Missing audio came back as silence, and after a damaged frame, later audio came back in its place. In a file with no stored length, such as an interrupted recording, seeking to the start of a frame failed, and every read after that failed too.
+- **Change, FLAC reader:** each decoded frame is buffered at the position its own header gives, and a read returns false if any sample before the end of the file is missing. Seeks go to the exact sample instead of rounding down to a multiple of 512, which could land in a damaged neighbouring frame. A failed seek is flushed so that the next read can work.
+- **Change, bundled libFLAC:** when the length is unknown, the search's upper bound is one past the target sample. It was the target itself, which excluded a target at the start of a frame.
+- **Change, `AudioFormatReader`:** a failed read still converts what was read to float, and leaves silence where nothing was read. Before, it left raw integers in the caller's float buffer, which play as full-scale noise. `readMaxLevels()` counts unreadable audio as silence instead of stopping.
+- **Default behaviour:** valid files read as before. A read that returned true over missing or damaged FLAC audio now returns false. `AudioFormatWriter::writeFromAudioReader()` therefore stops with false at damaged audio instead of copying it. An app that ignores the result gets silence there. An app built against a system libFLAC (`JUCE_INCLUDE_FLAC_CODE=0`) does not get the libFLAC change.
+- **Tests:** `FlacAudioFormat` in the Audio category.

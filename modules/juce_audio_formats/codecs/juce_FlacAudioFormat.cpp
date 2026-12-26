@@ -218,6 +218,7 @@ public:
         if (ok)
         {
             FLAC__stream_decoder_process_until_end_of_metadata (decoder);
+            FLAC__stream_decoder_get_decode_position (decoder, &firstFramePosition);
 
             if (lengthInSamples == 0 && sampleRate > 0)
             {
@@ -256,65 +257,41 @@ public:
         if (! ok)
             return false;
 
-        const auto getBufferedRange = [this] { return bufferedRange; };
+        const auto end = jmin (startSampleInFile + numSamples, lengthInSamples);
+        auto position = startSampleInFile;
+        bool allSamplesRead = true;
 
-        const auto readFromReservoir = [this, &destSamples, &numDestChannels, &startOffsetInDestBuffer, &startSampleInFile] (const Range<int64> rangeToRead)
+        while (position < jmin (end, readableEnd))
         {
-            const auto bufferIndices = rangeToRead - bufferedRange.getStart();
-            const auto writePos = (int64) startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile);
+            if (position < missingStart || bufferedRange.getEnd() <= position)
+                bufferNextFrameFrom (position);
+
+            if (position < bufferedRange.getStart())
+            {
+                allSamplesRead = false;
+                position = bufferedRange.getStart();
+                continue;
+            }
+
+            const auto numToCopy = jmin (end, bufferedRange.getEnd()) - position;
 
             for (int i = jmin (numDestChannels, reservoir.getNumChannels()); --i >= 0;)
-            {
                 if (destSamples[i] != nullptr)
-                {
-                    memcpy (destSamples[i] + writePos,
-                            reservoir.getReadPointer (i) + bufferIndices.getStart(),
-                            (size_t) bufferIndices.getLength() * sizeof (int));
-                }
-            }
-        };
+                    memcpy (destSamples[i] + startOffsetInDestBuffer + (position - startSampleInFile),
+                            reservoir.getReadPointer (i) + (position - bufferedRange.getStart()),
+                            (size_t) numToCopy * sizeof (int));
 
-        const auto fillReservoir = [this] (const int64 requestedStart)
-        {
-            if (requestedStart >= lengthInSamples)
-            {
-                bufferedRange = emptyRange (requestedStart);
-                return;
-            }
+            position += numToCopy;
+        }
 
-            if (requestedStart < bufferedRange.getStart()
-                || jmax (bufferedRange.getEnd(), bufferedRange.getStart() + (int64) 511) < requestedStart)
-            {
-                // had some problems with flac crashing if the read pos is aligned more
-                // accurately than this. Probably fixed in newer versions of the library, though.
-                bufferedRange = emptyRange (requestedStart & ~511);
-                FLAC__stream_decoder_seek_absolute (decoder, (FlacNamespace::FLAC__uint64) bufferedRange.getStart());
-                return;
-            }
-
-            bufferedRange = emptyRange (bufferedRange.getEnd());
-            FLAC__stream_decoder_process_single (decoder);
-        };
-
-        const auto remainingSamples = Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + numSamples },
-                                                                 getBufferedRange,
-                                                                 readFromReservoir,
-                                                                 fillReservoir);
-
-        if (! remainingSamples.isEmpty())
-            for (int i = numDestChannels; --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    zeromem (destSamples[i] + startOffsetInDestBuffer + (remainingSamples.getStart() - startSampleInFile),
-                             (size_t) remainingSamples.getLength() * sizeof (int));
-
-        return true;
+        return allSamplesRead && end <= position;
     }
 
-    void useSamples (const FlacNamespace::FLAC__int32* const buffer[], int numSamples)
+    void useSamples (const FlacNamespace::FLAC__int32* const buffer[], int64 startSample, int numSamples)
     {
         if (scanningForLength)
         {
-            lengthInSamples += numSamples;
+            lengthInSamples = jmax (lengthInSamples, startSample + numSamples);
         }
         else
         {
@@ -340,7 +317,8 @@ public:
                 }
             }
 
-            bufferedRange.setLength (numSamples);
+            // The decoder skips damaged frames, so this may not be the frame that was expected
+            bufferedRange = Range<int64>::withStartAndLength (startSample, numSamples);
         }
     }
 
@@ -379,7 +357,14 @@ public:
                                                                          const FlacNamespace::FLAC__int32* const buffer[],
                                                                          void* client_data)
     {
-        static_cast<FlacReader*> (client_data)->useSamples (buffer, (int) frame->header.blocksize);
+        auto& reader = *static_cast<FlacReader*> (client_data);
+
+        // A frame that doesn't match the file's header can't be used, and one of the two is damaged
+        if (frame->header.channels == reader.numChannels
+            && frame->header.bits_per_sample == reader.bitsPerSample
+            && frame->header.sample_rate == (uint32) reader.sampleRate)
+            reader.useSamples (buffer, (int64) frame->header.number.sample_number, (int) frame->header.blocksize);
+
         return FlacNamespace::FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
     }
 
@@ -395,9 +380,59 @@ public:
     }
 
 private:
+    /*  Buffers the frame that holds this sample or, if that's damaged, the next good one.
+        With no good frames left, the buffer is empty and positioned at the end of the file.
+    */
+    void bufferNextFrameFrom (int64 sample)
+    {
+        // Going a short way forwards doesn't need a seek, which not every stream can do
+        if (sample < bufferedRange.getEnd() || bufferedRange.getEnd() + reservoir.getNumSamples() < sample)
+            seekToOrBefore (sample);
+
+        missingStart = bufferedRange.getStart();
+
+        while (bufferedRange.getEnd() <= sample)
+        {
+            missingStart = bufferedRange.getEnd();
+            bufferedRange = emptyRange (missingStart);
+            FLAC__stream_decoder_process_single (decoder);
+            const auto state = FLAC__stream_decoder_get_state (decoder);
+
+            if (state == FlacNamespace::FLAC__STREAM_DECODER_END_OF_STREAM)
+                readableEnd = missingStart;
+
+            // In any other state, the decoder has no more frames
+            if (state != FlacNamespace::FLAC__STREAM_DECODER_SEARCH_FOR_FRAME_SYNC)
+                bufferedRange = emptyRange (lengthInSamples);
+        }
+    }
+
+    void seekToOrBefore (int64 sample)
+    {
+        // The decoder can't seek into a damaged frame, so try further and further back
+        for (int64 distance = 0; distance < sample; distance = jmax ((int64) 4096, distance * 2))
+        {
+            bufferedRange = emptyRange (lengthInSamples);
+
+            if (FLAC__stream_decoder_seek_absolute (decoder, (FlacNamespace::FLAC__uint64) (sample - distance))
+                && ! bufferedRange.isEmpty())
+                return;
+
+            // After a failed seek, the decoder refuses all further work until it is flushed
+            FLAC__stream_decoder_flush (decoder);
+        }
+
+        input->setPosition ((int64) firstFramePosition);
+        FLAC__stream_decoder_flush (decoder);
+        bufferedRange = emptyRange ((int64) 0);
+    }
+
     FlacNamespace::FLAC__StreamDecoder* decoder;
+    FlacNamespace::FLAC__uint64 firstFramePosition = 0;
     AudioBuffer<float> reservoir;
     Range<int64> bufferedRange;
+    int64 missingStart = 0; // Nothing between here and the start of bufferedRange can be decoded
+    int64 readableEnd = std::numeric_limits<int64>::max(); // Where the file turned out to stop, if that's early
     bool ok = false, scanningForLength = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FlacReader)
@@ -622,6 +657,197 @@ StringArray FlacAudioFormat::getQualityOptions()
 {
     return { "0 (Fastest)", "1", "2", "3", "4", "5 (Default)","6", "7", "8 (Highest quality)" };
 }
+
+#if JUCE_UNIT_TESTS
+
+class FlacAudioFormatTests final : public UnitTest
+{
+public:
+    FlacAudioFormatTests() : UnitTest ("FlacAudioFormat", UnitTestCategories::audio) {}
+
+    void runTest() override
+    {
+        // Never near zero, so that silence can't be mistaken for the source audio
+        auto random = getRandom();
+
+        for (int i = 0; i < source.getNumSamples(); ++i)
+            source.setSample (0, i, 0.1f + 0.8f * random.nextFloat());
+
+        const auto encoded = encode (48000, source.getNumSamples());
+        const auto numFrames = (source.getNumSamples() + frameSize - 1) / frameSize;
+
+        beginTest ("Every frame of a valid file can be read, and the space after the end is silent");
+        {
+            auto reader = open (encoded);
+            expect (findUnreadableFrames (*reader).isEmpty());
+
+            AudioBuffer<float> padded (1, 2 * frameSize);
+            expect (reader->read (&padded, 0, padded.getNumSamples(), source.getNumSamples() - frameSize, true, true));
+            expect (matchesSource (padded, source.getNumSamples() - frameSize, frameSize));
+            expectEquals (padded.getMagnitude (frameSize, frameSize), 0.0f);
+        }
+
+        beginTest ("A damaged frame fails to read, and everything around it can still be read");
+        {
+            auto firstFrame = encoded, middleFrame = encoded, foreignFrame = encoded;
+            firstFrame[firstFrameByte] ^= 0x40;
+            middleFrame[encoded.getSize() / 2] ^= 0x40;
+
+            // An intact frame from a file with another sample rate
+            const auto foreignStart = encode (48000, frameSize).getSize();
+            const auto foreignEnd = encode (48000, 2 * frameSize).getSize();
+            foreignFrame.copyFrom (&encode (44100, source.getNumSamples())[foreignStart], (int) foreignStart, foreignEnd - foreignStart);
+
+            for (const auto& damaged : { firstFrame, middleFrame, foreignFrame })
+            {
+                auto reader = open (damaged);
+                const auto unreadable = findUnreadableFrames (*reader);
+                expectEquals (unreadable.size(), 1);
+
+                const auto silence = Range<int>::withStartAndLength (unreadable[0] * frameSize, frameSize);
+
+                for (const auto start : { 0, silence.getStart() + 1, silence.getEnd() - 1 })
+                {
+                    AudioBuffer<float> audio (1, source.getNumSamples() - start);
+                    expect (! reader->read (&audio, 0, audio.getNumSamples(), start, true, true));
+                    expect (matchesSource (audio, start, audio.getNumSamples(), silence));
+
+                    float* channels[] { audio.getWritePointer (0) };
+                    expect (! reader->read (channels, 1, start, audio.getNumSamples()));
+                    expect (matchesSource (audio, start, audio.getNumSamples(), silence));
+                }
+
+                Range<float> levels;
+                reader->readMaxLevels (silence.getStart(), 2 * frameSize, &levels, 1);
+                expectWithinAbsoluteError (levels.getEnd(), source.getMagnitude (silence.getEnd(), frameSize), 1.0e-6f);
+            }
+        }
+
+        beginTest ("Frames that don't match the file's header fail to read");
+        {
+            auto wrongChannels = encoded, wrongRate = encoded;
+            wrongChannels[20] |= 0x0e;
+            wrongRate[19] ^= 0x08;
+            expectEquals (findUnreadableFrames (*open (wrongChannels)).size(), numFrames);
+            expectEquals (findUnreadableFrames (*open (wrongRate)).size(), numFrames);
+        }
+
+        beginTest ("A stream that can't seek can be read from a short way in");
+        {
+            for (const auto start : { 1, 511, frameSize + 1 })
+            {
+                auto reader = rawToUniquePtr (FlacAudioFormat().createReaderFor (new ForwardOnlyStream (encoded, true), true));
+                AudioBuffer<float> audio (1, source.getNumSamples() - start);
+                expect (reader->read (&audio, 0, audio.getNumSamples(), start, true, true));
+                expect (matchesSource (audio, start, audio.getNumSamples()));
+            }
+        }
+
+        auto truncated = encoded;
+        truncated.setSize (encoded.getSize() / 2);
+
+        beginTest ("Frames missing from the end of a file fail to read, and are silent");
+        {
+            auto reader = open (truncated);
+            expectEquals (reader->lengthInSamples, (int64) source.getNumSamples());
+
+            const auto numMissing = findUnreadableFrames (*reader).size();
+            expect (0 < numMissing && numMissing < numFrames);
+
+            Range<float> levels { 1.0f, 2.0f };
+            reader->readMaxLevels (source.getNumSamples() - frameSize, frameSize, &levels, 1);
+            expect (levels == Range<float>());
+        }
+
+        beginTest ("Everything in an interrupted recording, which has no stored length, can be read");
+        {
+            // A recording that never finished has a zero in the header's 36-bit length
+            truncated[21] &= (char) 0xf0;
+            zeromem (&truncated[22], 4);
+
+            auto reader = open (truncated);
+            const auto length = reader->lengthInSamples;
+            expect (0 < length && length < source.getNumSamples());
+            expect (findUnreadableFrames (*reader).isEmpty());
+
+            truncated[firstFrameByte] ^= 0x40;
+            reader = open (truncated);
+            expectEquals (reader->lengthInSamples, length);
+            expect (findUnreadableFrames (*reader) == Array<int> { 0 });
+        }
+    }
+
+private:
+    struct ForwardOnlyStream final : public MemoryInputStream
+    {
+        using MemoryInputStream::MemoryInputStream;
+        int64 getTotalLength() override    { return -1; }
+        bool setPosition (int64) override  { return false; }
+    };
+
+    /*  Checks each frame that can be read against the source. Going backwards makes each read seek. */
+    Array<int> findUnreadableFrames (AudioFormatReader& reader)
+    {
+        Array<int> unreadable;
+        const auto length = (int) reader.lengthInSamples;
+
+        for (auto index = (length - 1) / frameSize; index >= 0; --index)
+        {
+            const auto start = index * frameSize;
+            AudioBuffer<float> frame (1, jmin (frameSize, length - start));
+
+            if (reader.read (&frame, 0, frame.getNumSamples(), start, true, true))
+            {
+                expect (matchesSource (frame, start, frame.getNumSamples()));
+            }
+            else
+            {
+                expectEquals (frame.getMagnitude (0, frame.getNumSamples()), 0.0f);
+                unreadable.add (index);
+            }
+        }
+
+        return unreadable;
+    }
+
+    bool matchesSource (const AudioBuffer<float>& audio, int sourceStart, int numSamples, Range<int> silence = {}) const
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto expected = silence.contains (sourceStart + i) ? 0.0f : source.getSample (0, sourceStart + i);
+
+            if (! approximatelyEqual (audio.getSample (0, i), expected, absoluteTolerance (1.0e-6f)))
+                return false;
+        }
+
+        return true;
+    }
+
+    MemoryBlock encode (double sampleRate, int numSamples) const
+    {
+        MemoryBlock result;
+        std::unique_ptr<OutputStream> stream = std::make_unique<MemoryOutputStream> (result, false);
+        FlacAudioFormat().createWriterFor (stream, AudioFormatWriterOptions{}.withSampleRate (sampleRate)
+                                                                             .withNumChannels (1)
+                                                                             .withBitsPerSample (24)
+                                                                             .withQualityOptionIndex (1))
+                         ->writeFromAudioSampleBuffer (source, 0, numSamples);
+        return result;
+    }
+
+    static std::unique_ptr<AudioFormatReader> open (const MemoryBlock& data)
+    {
+        return rawToUniquePtr (FlacAudioFormat().createReaderFor (new MemoryInputStream (data, true), true));
+    }
+
+    static constexpr int frameSize = 1152; // What libFLAC uses at quality 1
+    static constexpr size_t firstFrameByte = 1000; // Past the metadata, and inside the first frame
+    AudioBuffer<float> source { 1, 48000 };
+};
+
+static FlacAudioFormatTests flacAudioFormatTests;
+
+#endif
 
 #endif
 

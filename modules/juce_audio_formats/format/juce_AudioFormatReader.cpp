@@ -59,13 +59,12 @@ bool AudioFormatReader::read (float* const* destChannels, int numDestChannels,
 {
     auto channelsAsInt = reinterpret_cast<int* const*> (destChannels);
 
-    if (! read (channelsAsInt, numDestChannels, startSampleInSource, numSamplesToRead, false))
-        return false;
+    const bool success = read (channelsAsInt, numDestChannels, startSampleInSource, numSamplesToRead, false);
 
     if (! usesFloatingPointData)
         convertFixedToFloat (channelsAsInt, numDestChannels, numSamplesToRead);
 
-    return true;
+    return success;
 }
 
 bool AudioFormatReader::read (int* const* destChannels,
@@ -76,17 +75,20 @@ bool AudioFormatReader::read (int* const* destChannels,
 {
     jassert (numDestChannels > 0); // you have to actually give this some channels to work with!
 
+    if (numSamplesToRead <= 0)
+        return true;
+
+    // Whatever a failed read doesn't fill is left as silence
+    for (int i = numDestChannels; --i >= 0;)
+        if (auto d = destChannels[i])
+            zeromem (d, (size_t) numSamplesToRead * sizeof (int));
+
     auto originalNumSamplesToRead = (size_t) numSamplesToRead;
     int startOffsetInDestBuffer = 0;
 
     if (startSampleInSource < 0)
     {
         auto silence = (int) jmin (-startSampleInSource, (int64) numSamplesToRead);
-
-        for (int i = numDestChannels; --i >= 0;)
-            if (auto d = destChannels[i])
-                zeromem (d, (size_t) silence * sizeof (int));
-
         startOffsetInDestBuffer += silence;
         numSamplesToRead -= silence;
         startSampleInSource = 0;
@@ -95,10 +97,9 @@ bool AudioFormatReader::read (int* const* destChannels,
     if (numSamplesToRead <= 0)
         return true;
 
-    if (! readSamples (destChannels,
-                       jmin ((int) numChannels, numDestChannels), startOffsetInDestBuffer,
-                       startSampleInSource, numSamplesToRead))
-        return false;
+    const bool success = readSamples (destChannels,
+                                      jmin ((int) numChannels, numDestChannels), startOffsetInDestBuffer,
+                                      startSampleInSource, numSamplesToRead);
 
     if (numDestChannels > (int) numChannels)
     {
@@ -120,15 +121,9 @@ bool AudioFormatReader::read (int* const* destChannels,
                     if (auto d = destChannels[i])
                         memcpy (d, lastFullChannel, sizeof (int) * originalNumSamplesToRead);
         }
-        else
-        {
-            for (int i = (int) numChannels; i < numDestChannels; ++i)
-                if (auto d = destChannels[i])
-                    zeromem (d, sizeof (int) * originalNumSamplesToRead);
-        }
     }
 
-    return true;
+    return success;
 }
 
 static bool readChannels (AudioFormatReader& reader, int** chans, AudioBuffer<float>* buffer,
@@ -185,8 +180,7 @@ bool AudioFormatReader::read (AudioBuffer<float>* buffer,
             chans[1] = dests[0];
         }
 
-        if (! read (chans, 2, readerStartSample, numSamples, true))
-            return false;
+        const bool success = read (chans, 2, readerStartSample, numSamples, true);
 
         // if the target's stereo and the source is mono, dupe the first channel
         if (numTargetChannels > 1
@@ -199,7 +193,7 @@ bool AudioFormatReader::read (AudioBuffer<float>* buffer,
         if (! usesFloatingPointData)
             convertFixedToFloat (dests, 2, numSamples);
 
-        return true;
+        return success;
     }
 
     if (numTargetChannels <= 64)
@@ -239,8 +233,7 @@ void AudioFormatReader::readMaxLevels (int64 startSampleInFile, int64 numSamples
     {
         auto numToDo = (int) jmin (numSamples, (int64) bufferSize);
 
-        if (! read (intBuffer, channelsToRead, startSampleInFile, numToDo, false))
-            break;
+        read (intBuffer, channelsToRead, startSampleInFile, numToDo, false);
 
         for (int i = 0; i < channelsToRead; ++i)
         {

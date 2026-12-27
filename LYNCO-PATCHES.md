@@ -616,3 +616,10 @@ New in .6. Revised before publication: the first draft checked once per activati
 - **Why:** the meter took the device manager's level getter when it was made and kept it. While anything holds that getter, the manager measures the level of every input sample on the audio thread. A selector that was made ahead of time or hidden therefore cost audio-thread work and a 20 Hz timer for a meter nobody saw.
 - **Change:** the meter takes the getter and starts its timer when it comes on the screen, and gives both up when it leaves it, whether it was hidden itself or something it stands in was.
 - **Default behaviour:** a visible meter reads as before.
+
+### P031: A subclass of the device selector can place its names and controls
+
+- **Files:** `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.h`, `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.cpp`.
+- **Why:** the controls took a fixed 60% of the width beginning at 35%, and the names had whatever was left of them, which squeezes the long ones on a narrow screen. Nothing said which name belongs to which row, so an app could only search the component's children after each layout and move them again.
+- **Change:** `getControlColumn()` gives the part of the width the controls take, and `layOutName()` is called for each row's name, with which row it is, once the row's control has its bounds. Both are virtual.
+- **Default behaviour:** unchanged.

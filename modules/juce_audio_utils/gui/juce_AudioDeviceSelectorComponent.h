@@ -95,6 +95,34 @@ public:
     ListBox* getMidiInputSelectorListBox() const noexcept;
 
     //==============================================================================
+    /** The rows of the panel, as layOutName() tells them apart. */
+    enum class Row
+    {
+        deviceType,
+        output,         /**< Or the one device, where a type doesn't separate inputs and outputs. */
+        input,
+        outputChannels,
+        inputChannels,
+        sampleRate,
+        bufferSize,
+        midiInputs,
+        midiOutput
+    };
+
+    /** The part of the width that the controls take. Their names stand to the left of it.
+
+        Every layout asks for it, so a subclass can change it along with its size.
+    */
+    virtual Range<int> getControlColumn() const;
+
+    /** Called by every layout for the name of each row, once the row's control has its bounds.
+
+        The name is attached to the control and has been placed beside it. A subclass can change
+        its text, style and bounds here. Does nothing by default.
+    */
+    virtual void layOutName (Row, Label& name, const Component& control);
+
+    //==============================================================================
     /** @internal */
     void resized() override;
 

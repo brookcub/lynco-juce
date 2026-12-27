@@ -289,6 +289,21 @@ private:
 };
 
 //==============================================================================
+struct NamedRow
+{
+    AudioDeviceSelectorComponent::Row row;
+    Label* name;
+    Component* control;
+};
+
+static void layOutNames (AudioDeviceSelectorComponent& selector, std::initializer_list<NamedRow> rows)
+{
+    for (const auto& [row, name, control] : rows)
+        if (name != nullptr && control != nullptr)
+            selector.layOutName (row, *name, *control);
+}
+
+//==============================================================================
 class AudioDeviceSettingsPanel : public Component,
                                  private ChangeListener
 {
@@ -320,7 +335,8 @@ public:
 
     void resized() override
     {
-        Rectangle<int> r (proportionOfWidth (0.35f), 0, proportionOfWidth (0.6f), 3000);
+        const auto column = parent.getControlColumn();
+        Rectangle<int> r (column.getStart(), 0, column.getLength(), 3000);
 
         const int maxListBoxHeight = 100;
         const int h = parent.getItemHeight();
@@ -425,6 +441,14 @@ public:
 
             r.removeFromTop (space);
         }
+
+        using Row = AudioDeviceSelectorComponent::Row;
+        layOutNames (parent, { { Row::output,         outputDeviceLabel.get(), outputDeviceDropDown.get() },
+                               { Row::input,          inputDeviceLabel.get(),  inputDeviceDropDown.get() },
+                               { Row::outputChannels, outputChanLabel.get(),   outputChanList.get() },
+                               { Row::inputChannels,  inputChanLabel.get(),    inputChanList.get() },
+                               { Row::sampleRate,     sampleRateLabel.get(),   sampleRateDropDown.get() },
+                               { Row::bufferSize,     bufferSizeLabel.get(),   bufferSizeDropDown.get() } });
 
         setSize (getWidth(), r.getY());
     }
@@ -1168,7 +1192,8 @@ void AudioDeviceSelectorComponent::setItemHeight (int newItemHeight)
 
 void AudioDeviceSelectorComponent::resized()
 {
-    Rectangle<int> r (proportionOfWidth (0.35f), 15, proportionOfWidth (0.6f), 3000);
+    const auto column = getControlColumn();
+    Rectangle<int> r (column.getStart(), 15, column.getLength(), 3000);
     auto space = itemHeight / 4;
 
     if (deviceTypeDropDown != nullptr)
@@ -1202,9 +1227,20 @@ void AudioDeviceSelectorComponent::resized()
     if (midiOutputSelector != nullptr)
         midiOutputSelector->setBounds (r.removeFromTop (itemHeight));
 
+    layOutNames (*this, { { Row::deviceType, deviceTypeDropDownLabel.get(), deviceTypeDropDown.get() },
+                          { Row::midiInputs, midiInputsLabel.get(),         midiInputsList.get() },
+                          { Row::midiOutput, midiOutputLabel.get(),         midiOutputSelector.get() } });
+
     r.removeFromTop (itemHeight);
     setSize (getWidth(), r.getY());
 }
+
+Range<int> AudioDeviceSelectorComponent::getControlColumn() const
+{
+    return Range<int>::withStartAndLength (proportionOfWidth (0.35f), proportionOfWidth (0.6f));
+}
+
+void AudioDeviceSelectorComponent::layOutName (Row, Label&, const Component&) {}
 
 void AudioDeviceSelectorComponent::childBoundsChanged (Component* child)
 {

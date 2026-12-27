@@ -1382,7 +1382,10 @@ AudioDeviceManager::LevelMeter::LevelMeter() noexcept : level() {}
 void AudioDeviceManager::LevelMeter::updateLevel (const float* const* channelData, int numChannels, int numSamples) noexcept
 {
     if (getReferenceCount() <= 1)
+    {
+        level = 0; // or the next getter would read an old peak
         return;
+    }
 
     auto localLevel = level.get();
 
@@ -1785,6 +1788,30 @@ public:
             manager.removeAudioCallback (&callback);
         }
 
+        beginTest ("A level getter doesn't read a peak from before it was taken");
+        {
+            AudioDeviceManager manager;
+            manager.addAudioDeviceType (std::make_unique<MockDeviceType> ("foo"));
+            manager.initialiseWithDefaultDevices (2, 2);
+
+            if (auto* device = dynamic_cast<MockDevice*> (manager.getCurrentAudioDevice()))
+            {
+                auto getter = manager.getInputLevelGetter();
+                device->deliver (128, {}, 1.0f);
+                expectGreaterThan (getter->getCurrentLevel(), 0.9);
+
+                getter = nullptr;
+                device->deliver (128, {});
+
+                getter = manager.getInputLevelGetter();
+                expectEquals (getter->getCurrentLevel(), 0.0);
+            }
+            else
+            {
+                expect (false);
+            }
+        }
+
         // Acceptance tests for P008.1 (the enforcer's split blocks). Builders do not edit them.
         // A split block that starts k samples into the device's callback sees each role's
         // observation unchanged in time and flags, with its offset k smaller; the expected offsets
@@ -2118,10 +2145,10 @@ private:
             callback->audioDeviceError (message);
         }
 
-        // Emulates the device calling back with one block of silence.
-        void deliver (int numSamples, const AudioIODeviceCallbackContext& context)
+        // Emulates the device calling back with one block, silent unless told otherwise.
+        void deliver (int numSamples, const AudioIODeviceCallbackContext& context, float inputValue = 0.0f)
         {
-            std::vector<std::vector<float>> inData  ((size_t) inChannels .countNumberOfSetBits(), std::vector<float> ((size_t) numSamples));
+            std::vector<std::vector<float>> inData  ((size_t) inChannels .countNumberOfSetBits(), std::vector<float> ((size_t) numSamples, inputValue));
             std::vector<std::vector<float>> outData ((size_t) outChannels.countNumberOfSetBits(), std::vector<float> ((size_t) numSamples));
             std::vector<const float*> inPointers;
             std::vector<float*> outPointers;

@@ -612,10 +612,11 @@ New in .6. Revised before publication: the first draft checked once per activati
 
 ### P030: The device selector's input meter measures only while it can be seen
 
-- **File:** `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.cpp`.
+- **Files:** `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.cpp`, `modules/juce_audio_devices/audio_io/juce_AudioDeviceManager.cpp`.
 - **Why:** the meter took the device manager's level getter when it was made and kept it. While anything holds that getter, the manager measures the level of every input sample on the audio thread. A selector that was made ahead of time or hidden therefore cost audio-thread work and a 20 Hz timer for a meter nobody saw.
-- **Change:** the meter takes the getter and starts its timer when it comes on the screen, and gives both up when it leaves it, whether it was hidden itself or something it stands in was.
+- **Change:** the meter takes the getter and starts its timer when it comes on the screen, and gives both up when it leaves it, whether it was hidden itself or something it stands in was. While nothing holds a level getter, the manager sets that level to 0, so a getter taken later doesn't read an old peak.
 - **Default behaviour:** a visible meter reads as before.
+- **Test:** `AudioDeviceManager` in the Audio category.
 
 ### P031: A subclass of the device selector can place its names and controls
 

@@ -115,7 +115,7 @@ public:
     */
     virtual Range<int> getControlColumn() const;
 
-    /** Called by every layout for the name of each row, once the row's control has its bounds.
+    /** Called by every layout for the name of each visible row, once the row's control has its bounds.
 
         The name is attached to the control and has been placed beside it. A subclass can change
         its text, style and bounds here. Does nothing by default.

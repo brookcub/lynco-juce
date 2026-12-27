@@ -299,7 +299,7 @@ struct NamedRow
 static void layOutNames (AudioDeviceSelectorComponent& selector, std::initializer_list<NamedRow> rows)
 {
     for (const auto& [row, name, control] : rows)
-        if (name != nullptr && control != nullptr)
+        if (name != nullptr && control != nullptr && control->isVisible())
             selector.layOutName (row, *name, *control);
 }
 

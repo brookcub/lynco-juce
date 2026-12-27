@@ -622,5 +622,5 @@ New in .6. Revised before publication: the first draft checked once per activati
 
 - **Files:** `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.h`, `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.cpp`.
 - **Why:** the controls took a fixed 60% of the width beginning at 35%, and the names had whatever was left of them, which squeezes the long ones on a narrow screen. Nothing said which name belongs to which row, so an app could only search the component's children after each layout and move them again.
-- **Change:** `getControlColumn()` gives the part of the width the controls take, and `layOutName()` is called for each row's name, with which row it is, once the row's control has its bounds. Both are virtual.
+- **Change:** `getControlColumn()` gives the part of the width the controls take, and `layOutName()` is called for each visible row's name, with which row it is, once the row's control has its bounds. Both are virtual.
 - **Default behaviour:** unchanged.

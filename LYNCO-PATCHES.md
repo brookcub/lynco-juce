@@ -624,3 +624,12 @@ New in .6. Revised before publication: the first draft checked once per activati
 - **Why:** the controls took a fixed 60% of the width beginning at 35%, and the names had whatever was left of them, which squeezes the long ones on a narrow screen. Nothing said which name belongs to which row, so an app could only search the component's children after each layout and move them again.
 - **Change:** `getControlColumn()` gives the part of the width the controls take, and `layOutName()` is called for each visible row's name, with which row it is, once the row's control has its bounds. Both are virtual.
 - **Default behaviour:** unchanged.
+
+### P032: Shared WASAPI modes ask once per channel count, not once per sample format
+
+- **Files:** `modules/juce_audio_devices/native/juce_WASAPI_windows.cpp`.
+- **Why:** creating a WASAPI device asks Windows, through `IAudioClient::IsFormatSupported()`, which channel counts it supports: up to 62 counts, each in 7 sample formats, for the output and again for the input. One question can take several milliseconds, so an app could wait seconds for its first audio callback.
+- **Change:** in the shared modes `queryMaxNumChannels()` asks with the first entry of `formatsToTry` only, 32-bit float. There the audio engine converts between sample formats itself, so the sample format doesn't change how many channels it accepts. Exclusive mode, where the device itself must accept the format, still asks with all 7. Every channel count is still asked, because an engine can accept more channels than its mix format has.
+- **Default behaviour:** the same channels, sample rates and buffer sizes are reported, sooner. A driver whose shared mode accepted a channel count in another sample format but not in 32-bit float would report fewer channels; none is known.
+- **Measured:** Windows 11 laptop, built-in speaker and microphone, on `lynco-8.0.12.10`, whose copy of this file is the same as in `.11`. Five starts of a release build with and without the patch, in turn, median: 413 questions to the speaker became 59 (3380 ms to 454 ms), and the first audio callback came after 2154 ms instead of 5189 ms. In shared, low latency and exclusive mode both devices reported the same channels, sample rates and buffer sizes with and without it.
+- **Not tried:** Bluetooth, USB and HDMI devices, and any device with more than 6 channels.

@@ -835,13 +835,17 @@ private:
 
         auto result = fallbackNumChannels;
 
+        // Each question can take milliseconds. In shared mode the audio engine converts sample formats itself, so
+        // the format can't change how many channels it offers, and asking about its own (float) is enough.
+        const auto numFormatsToTry = isExclusiveMode (deviceMode) ? std::size (formatsToTry) : (size_t) 1;
+
         for (auto ch = maxNumChannelsToQuery; ch > result; --ch)
         {
             auto channelMask = static_cast<DWORD> ((1 << ch) - 1);
 
             for (auto rate : rates)
-                for (auto const& sampleFormat: formatsToTry)
-                    if (auto format = tryFormat (sampleFormat, clientToUse, deviceMode, ch, rate, channelMask))
+                for (size_t i = 0; i < numFormatsToTry; ++i)
+                    if (auto format = tryFormat (formatsToTry[i], clientToUse, deviceMode, ch, rate, channelMask))
                         result = jmax (static_cast<int> (format->Format.nChannels), result);
         }
 

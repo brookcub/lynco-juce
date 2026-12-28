@@ -64,6 +64,7 @@ struct SimpleDeviceManagerInputLevelMeter final : public Component,
     void componentVisibilityChanged() override
     {
         level = 0;
+        repaint(); // a parent may have kept a picture of the old level
 
         if (isShowing())
         {

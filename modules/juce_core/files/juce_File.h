@@ -555,6 +555,10 @@ public:
 
         If replacement succeeds the original file is deleted.
 
+        This tries once. On POSIX systems the target is replaced in one step, so that at any
+        moment it is either the old file or the complete new one, and a failure leaves the
+        old one as it was.
+
         @returns    true if the operation succeeds
     */
     bool replaceFileIn (const File& targetLocation) const;

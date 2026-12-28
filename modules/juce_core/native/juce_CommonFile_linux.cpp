@@ -42,7 +42,7 @@ bool File::copyInternal (const File& dest) const
     if (dest.deleteFile())
     {
         {
-            FileOutputStream out (dest);
+            FileOutputStream out (dest, 0); // Unbuffered, so that a failure to write the last part isn't missed
 
             if (out.failedToOpen())
                 return false;

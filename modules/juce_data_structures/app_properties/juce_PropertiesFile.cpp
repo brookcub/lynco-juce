@@ -320,6 +320,11 @@ bool PropertiesFile::saveAsBinary()
             if (! writeToStream (out))
                 return false;
         }
+
+        out.flush();
+
+        if (out.getStatus().failed())
+            return false;
     }
 
     if (! tempFile.overwriteTargetFileWithTemporary())

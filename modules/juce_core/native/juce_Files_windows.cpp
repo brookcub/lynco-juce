@@ -461,6 +461,8 @@ ssize_t FileOutputStream::writeInternal (const void* bufferToWrite, size_t numBy
     if (fileHandle != nullptr)
         if (! WriteFile ((HANDLE) fileHandle, bufferToWrite, (DWORD) numBytes, &actualNum, nullptr))
             status = WindowsFileHelpers::getResultForLastError();
+        else if (actualNum != numBytes)
+            status = Result::fail ("Incomplete write");
 
     return (ssize_t) actualNum;
 }

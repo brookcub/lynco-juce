@@ -770,7 +770,7 @@ bool File::appendData (const void* const dataToAppend,
     if (numberOfBytes == 0)
         return true;
 
-    FileOutputStream fout (*this, 8192);
+    FileOutputStream fout (*this, 0); // Unbuffered, so that write() tells whether the data reached the file
     return fout.openedOk() && fout.write (dataToAppend, numberOfBytes);
 }
 
@@ -781,25 +781,28 @@ bool File::replaceWithData (const void* const dataToWrite,
         return deleteFile();
 
     TemporaryFile tempFile (*this, TemporaryFile::useHiddenFile);
-    tempFile.getFile().appendData (dataToWrite, numberOfBytes);
-    return tempFile.overwriteTargetFileWithTemporary();
+    return tempFile.getFile().appendData (dataToWrite, numberOfBytes)
+            && tempFile.overwriteTargetFileWithTemporary();
 }
 
 bool File::appendText (const String& text, bool asUnicode, bool writeHeaderBytes, const char* lineFeed) const
 {
-    FileOutputStream fout (*this);
+    FileOutputStream fout (*this, 0);
 
     if (fout.failedToOpen())
         return false;
 
-    return fout.writeText (text, asUnicode, writeHeaderBytes, lineFeed);
+    MemoryOutputStream data;
+
+    return data.writeText (text, asUnicode, writeHeaderBytes, lineFeed)
+            && (data.getDataSize() == 0 || fout.write (data.getData(), data.getDataSize()));
 }
 
 bool File::replaceWithText (const String& textToWrite, bool asUnicode, bool writeHeaderBytes, const char* lineFeed) const
 {
     TemporaryFile tempFile (*this, TemporaryFile::useHiddenFile);
-    tempFile.getFile().appendText (textToWrite, asUnicode, writeHeaderBytes, lineFeed);
-    return tempFile.overwriteTargetFileWithTemporary();
+    return tempFile.getFile().appendText (textToWrite, asUnicode, writeHeaderBytes, lineFeed)
+            && tempFile.overwriteTargetFileWithTemporary();
 }
 
 bool File::hasIdenticalContentTo (const File& other) const

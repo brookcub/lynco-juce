@@ -326,7 +326,8 @@ int64 OutputStream::writeFromInputStream (InputStream& source, int64 numBytesToW
         if (num <= 0)
             break;
 
-        write (buffer, (size_t) num);
+        if (! write (buffer, (size_t) num))
+            break;
 
         numBytesToWrite -= num;
         numWritten += num;

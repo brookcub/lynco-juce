@@ -427,7 +427,18 @@ bool File::moveInternal (const File& dest) const
 
 bool File::replaceInternal (const File& dest) const
 {
-    return moveInternal (dest);
+    // rename() puts the new file in place in one step, or leaves the old one alone.
+    if (rename (fullPath.toUTF8(), dest.getFullPathName().toUTF8()) == 0)
+        return true;
+
+    if (errno != EXDEV)
+        return false;
+
+    // It can't cross file systems, so the data has to be beside the old file first.
+    const TemporaryFile copy (dest);
+
+    return copyInternal (copy.getFile())
+            && rename (copy.getFile().getFullPathName().toUTF8(), dest.getFullPathName().toUTF8()) == 0;
 }
 
 Result File::createDirectoryInternal (const String& fileName) const
@@ -529,12 +540,26 @@ ssize_t FileOutputStream::writeInternal (const void* data, size_t numBytes)
     if (! fileHandle.isValid())
         return 0;
 
-    auto result = ::write (fileHandle.get(), data, numBytes);
+    size_t numWritten = 0;
 
-    if (result == -1)
-        status = getResultForErrno();
+    // write() can take only part of the data without an error, as when the disk fills up.
+    // Asking for the rest either writes it or says why it can't be written.
+    while (numWritten < numBytes)
+    {
+        const auto result = ::write (fileHandle.get(), addBytesToPointer (data, numWritten), numBytes - numWritten);
 
-    return (ssize_t) result;
+        if (result > 0)
+        {
+            numWritten += (size_t) result;
+        }
+        else if (result == 0 || errno != EINTR)
+        {
+            status = result == 0 ? Result::fail ("Incomplete write") : getResultForErrno();
+            break;
+        }
+    }
+
+    return (ssize_t) numWritten;
 }
 
 #ifndef JUCE_ANDROID

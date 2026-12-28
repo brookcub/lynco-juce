@@ -609,3 +609,11 @@ New in .6. Revised before publication: the first draft checked once per activati
 - **Change, `AudioFormatReader`:** a failed read still converts what was read to float, and leaves silence where nothing was read. Before, it left raw integers in the caller's float buffer, which play as full-scale noise. `readMaxLevels()` counts unreadable audio as silence instead of stopping.
 - **Default behaviour:** valid files read as before. A read that returned true over missing or damaged FLAC audio now returns false. `AudioFormatWriter::writeFromAudioReader()` therefore stops with false at damaged audio instead of copying it. An app that ignores the result gets silence there. In a file cut out of a longer stream, whose first frame isn't numbered 0, the samples before that frame count as missing. If a cut-off file grows after a read has found its early end, only a new reader sees the added audio.
 - **Tests:** `FlacAudioFormat` in the Audio category.
+
+### P030: The device selector's input meter measures only while it can be seen
+
+- **Files:** `modules/juce_audio_utils/gui/juce_AudioDeviceSelectorComponent.cpp`, `modules/juce_audio_devices/audio_io/juce_AudioDeviceManager.cpp`.
+- **Why:** the meter took the device manager's level getter when it was made and kept it. While anything holds that getter, the manager measures the level of every input sample on the audio thread. A selector that was made ahead of time or hidden therefore cost audio-thread work and a 20 Hz timer for a meter nobody saw.
+- **Change:** the meter takes the getter and starts its timer when it comes on the screen, and gives both up when it leaves it, whether it was hidden itself or something it stands in was. While nothing holds a level getter, the manager sets that level to 0, so a getter taken later doesn't read an old peak.
+- **Default behaviour:** a visible meter reads as before.
+- **Test:** `AudioDeviceManager` in the Audio category.

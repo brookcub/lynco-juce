@@ -35,30 +35,46 @@
 namespace juce
 {
 
+// The device manager measures the input for as long as anything holds its level getter,
+// so the meter holds one only while it can be seen.
 struct SimpleDeviceManagerInputLevelMeter final : public Component,
-                                                  public Timer
+                                                  private Timer,
+                                                  private ComponentMovementWatcher
 {
-    SimpleDeviceManagerInputLevelMeter (AudioDeviceManager& m)  : manager (m)
-    {
-        startTimerHz (20);
-        inputLevelGetter = manager.getInputLevelGetter();
-    }
+    SimpleDeviceManagerInputLevelMeter (AudioDeviceManager& m)
+        : ComponentMovementWatcher (static_cast<Component*> (this)), manager (m) {}
 
     void timerCallback() override
     {
+        auto newLevel = (float) inputLevelGetter->getCurrentLevel();
+
+        if (std::abs (level - newLevel) > 0.005f)
+        {
+            level = newLevel;
+            repaint();
+        }
+    }
+
+    using ComponentMovementWatcher::componentVisibilityChanged;
+    using ComponentMovementWatcher::componentMovedOrResized;
+
+    void componentMovedOrResized (bool, bool) override {}
+    void componentPeerChanged() override {}
+
+    void componentVisibilityChanged() override
+    {
+        level = 0;
+        repaint(); // a parent may have kept a picture of the old level
+
         if (isShowing())
         {
-            auto newLevel = (float) inputLevelGetter->getCurrentLevel();
-
-            if (std::abs (level - newLevel) > 0.005f)
-            {
-                level = newLevel;
-                repaint();
-            }
+            inputLevelGetter = manager.getInputLevelGetter();
+            startTimerHz (20);
         }
         else
         {
-            level = 0;
+            stopTimer();
+            inputLevelGetter = nullptr;
         }
     }
 

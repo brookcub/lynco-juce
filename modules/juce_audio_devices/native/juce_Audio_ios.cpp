@@ -54,6 +54,9 @@ struct AudioSessionHolder
     void handleStatusChange (bool enabled, const char* reason) const;
     void handleRouteChange (AVAudioSessionRouteChangeReason reason);
 
+    // Notifications can arrive on any thread. Holding this while a device or device type is told of one
+    // also keeps it from being deleted meanwhile.
+    CriticalSection activeObjectsLock;
     Array<iOSAudioIODevice::Pimpl*> activeDevices;
     Array<iOSAudioIODeviceType*> activeDeviceTypes;
 
@@ -351,12 +354,16 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
         channelData.reconfigure ({}, {});
         setAudioSessionActive (false);
 
+        const ScopedLock sl (sessionHolder->activeObjectsLock);
         sessionHolder->activeDevices.add (this);
     }
 
     ~Pimpl() override
     {
-        sessionHolder->activeDevices.removeFirstMatchingValue (this);
+        {
+            const ScopedLock sl (sessionHolder->activeObjectsLock);
+            sessionHolder->activeDevices.removeFirstMatchingValue (this);
+        }
 
         close();
     }
@@ -1687,11 +1694,13 @@ void iOSAudioIODevice::switchApplication()                          { return pim
 iOSAudioIODeviceType::iOSAudioIODeviceType()
     : AudioIODeviceType (iOSAudioDeviceName)
 {
+    const ScopedLock sl (sessionHolder->activeObjectsLock);
     sessionHolder->activeDeviceTypes.add (this);
 }
 
 iOSAudioIODeviceType::~iOSAudioIODeviceType()
 {
+    const ScopedLock sl (sessionHolder->activeObjectsLock);
     sessionHolder->activeDeviceTypes.removeFirstMatchingValue (this);
 }
 
@@ -1723,12 +1732,16 @@ AudioSessionHolder::~AudioSessionHolder()   { [nativeSession release]; }
 
 void AudioSessionHolder::handleStatusChange (bool enabled, const char* reason) const
 {
+    const ScopedLock sl (activeObjectsLock);
+
     for (auto device: activeDevices)
         device->handleStatusChange (enabled, reason);
 }
 
 void AudioSessionHolder::handleRouteChange (AVAudioSessionRouteChangeReason reason)
 {
+    const ScopedLock sl (activeObjectsLock);
+
     for (auto device: activeDevices)
         device->handleRouteChange (reason);
 

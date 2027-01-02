@@ -633,3 +633,11 @@ New in .6. Revised before publication: the first draft checked once per activati
 - **Default behaviour:** the same channels, sample rates and buffer sizes are reported, sooner. A driver whose shared mode accepted a channel count in another sample format but not in 32-bit float would report fewer channels; none is known.
 - **Measured:** Windows 11 laptop, built-in speaker and microphone, on `lynco-8.0.12.10`, whose copy of this file is the same as in `.11`. Five starts of a release build with and without the patch, in turn, median: 413 questions to the speaker became 59 (3380 ms to 454 ms), and the first audio callback came after 2154 ms instead of 5189 ms. In shared, low latency and exclusive mode both devices reported the same channels, sample rates and buffer sizes with and without it. Asked directly in shared mode, neither device accepted a channel count in another format that it refused in float; the 20-bit formats were refused at every count.
 - **Not tried:** Bluetooth, USB and HDMI devices, and any device with more than 6 channels.
+
+### P034: iOS audio notifications can't reach a device that is being deleted
+
+- **Files:** `modules/juce_audio_devices/native/juce_Audio_ios.cpp`.
+- **Why:** iOS posts route change, interruption and media services notifications on threads other than the one that creates and deletes devices. The handlers walk the lists of live devices and device types, and nothing locked those lists, so a notification that arrived while a device was being deleted could run on the deleted object and crash.
+- **Change:** a lock guards both lists, and is held while their members are told of a notification, so deleting a device or device type waits until the notification has been handled.
+- **Default behaviour:** unchanged, except that a deletion can now wait for a notification that is being handled. For that reason `audioDeviceError()` must not block on the thread that is deleting the device.
+- **Test:** not run on iOS hardware.
